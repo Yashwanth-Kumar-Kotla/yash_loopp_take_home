@@ -1,0 +1,16 @@
+# Single source of truth for refund limits. data/policies/refunds.md must agree
+# (enforced by tests/core/test_policy_consistency.py).
+required_contract_status: active
+tiers:
+  free:
+    cap_cents: 0          # free tier has no refunds; requests escalate
+    window_days: null
+    max_per_30d: 0
+  pro:
+    cap_cents: 10000      # $100 per refund
+    window_days: 30
+    max_per_30d: 1
+  enterprise:
+    cap_cents: 50000      # $500 per refund
+    window_days: 60
+    max_per_30d: 3

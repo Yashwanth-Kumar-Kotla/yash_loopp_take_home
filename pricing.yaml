@@ -1,0 +1,10 @@
+# Estimated list prices (USD). Used only for the "estimated cost" display.
+# last_verified is the date these were last checked against provider pricing pages.
+last_verified: "2026-11-24 (from provider list prices; re-check before submission)"
+models:
+  gpt-4.1-mini:   { input_per_1m: 0.40, cached_input_per_1m: 0.10, output_per_1m: 1.60 }
+  gpt-4o-mini:    { input_per_1m: 0.15, cached_input_per_1m: 0.075, output_per_1m: 0.60 }
+  gpt-4.1-nano:   { input_per_1m: 0.10, cached_input_per_1m: 0.025, output_per_1m: 0.40 }
+embed_per_1m: 0.02          # text-embedding-3-small
+stt_per_minute: 0.0077      # Deepgram Nova-3 streaming, pay-as-you-go
+tts_per_1k_chars: 0.04      # Cartesia Sonic (approx. per 1k characters)
