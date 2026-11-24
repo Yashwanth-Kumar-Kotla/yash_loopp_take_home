@@ -25,7 +25,7 @@ class Settings(BaseSettings):
 
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:3000"])
     demo_chaos: bool = False
-    tau_lo: float = 0.45
+    tau_lo: float = 0.40
     tau_hi: float = 0.70
 
     @field_validator("cors_origins", mode="before")
