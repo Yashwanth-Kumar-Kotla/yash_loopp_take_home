@@ -32,6 +32,14 @@ MESSAGES = [
 ]
 
 
+def extra_args(model: str) -> dict[str, object]:
+    # Reasoning models: ask for the lowest reasoning effort to keep TTFT low.
+    if model.startswith("gpt-5"):
+        effort = "none" if model.startswith(("gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.5")) else "minimal"
+        return {"reasoning_effort": effort}
+    return {}
+
+
 async def one(client: AsyncOpenAI, model: str) -> tuple[float, bool]:
     t0 = time.perf_counter()
     ttft: float | None = None
@@ -42,6 +50,7 @@ async def one(client: AsyncOpenAI, model: str) -> tuple[float, bool]:
         tools=TOOLS,
         parallel_tool_calls=False,
         stream=True,  # type: ignore[arg-type]
+        **extra_args(model),  # type: ignore[arg-type]
     )
     async for chunk in stream:
         if not chunk.choices:

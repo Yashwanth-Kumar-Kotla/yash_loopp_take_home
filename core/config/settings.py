@@ -12,8 +12,9 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://postgres:postgres@localhost:5432/support"
     openai_api_key: str = ""
-    llm_model: str = "gpt-4.1-mini"
-    llm_fallback_model: str = "gpt-4o-mini"
+    llm_model: str = "gpt-5.4-mini"
+    llm_fallback_model: str = "gpt-4.1-mini"
+    classifier_model: str = "gpt-5.4-nano"
     embed_model: str = "text-embedding-3-small"
 
     deepgram_api_key: str = ""
