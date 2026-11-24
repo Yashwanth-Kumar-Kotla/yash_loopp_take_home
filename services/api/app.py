@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from core.config.settings import VERSION, get_settings
+from services.api.routes import voice
 
 
 def create_app() -> FastAPI:
@@ -15,6 +16,8 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["Retry-After"],
     )
+
+    app.include_router(voice.router)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, object]:

@@ -1,0 +1,57 @@
+import json
+import uuid
+from datetime import timedelta
+
+from fastapi import APIRouter, HTTPException
+from livekit import api
+from pydantic import BaseModel
+
+from core.config.settings import get_settings
+
+AGENT_NAME = "support-agent"
+VOICE_TOKEN_TTL = timedelta(seconds=300)  # spec: max 5 voice minutes per token
+
+router = APIRouter(prefix="/voice", tags=["voice"])
+
+
+class VoiceTokenRequest(BaseModel):
+    session_id: uuid.UUID
+
+
+class VoiceTokenResponse(BaseModel):
+    token: str
+    url: str
+    room: str
+
+
+def room_name(session_id: uuid.UUID | str) -> str:
+    return f"sess_{session_id}"
+
+
+@router.post("/token")
+async def voice_token(req: VoiceTokenRequest) -> VoiceTokenResponse:
+    s = get_settings()
+    if not (s.livekit_url and s.livekit_api_key and s.livekit_api_secret):
+        raise HTTPException(status_code=503, detail="voice_not_configured")
+    sid = str(req.session_id)
+    room = room_name(sid)
+    token = (
+        api.AccessToken(s.livekit_api_key, s.livekit_api_secret)
+        .with_identity(f"user_{sid[:8]}_{uuid.uuid4().hex[:6]}")
+        .with_name("Customer")
+        .with_ttl(VOICE_TOKEN_TTL)
+        .with_grants(
+            api.VideoGrants(
+                room_join=True, room=room, can_publish=True, can_subscribe=True, can_publish_data=True
+            )
+        )
+        .with_room_config(
+            api.RoomConfiguration(
+                agents=[
+                    api.RoomAgentDispatch(agent_name=AGENT_NAME, metadata=json.dumps({"session_id": sid}))
+                ]
+            )
+        )
+        .to_jwt()
+    )
+    return VoiceTokenResponse(token=token, url=s.livekit_url, room=room)
