@@ -219,3 +219,18 @@ async def test_concurrent_different_refunds_cannot_exceed_limits(
     loser = next(r for r in results if not r.ok)
     assert loser.error and loser.error.code in ("over_cap", "refund_frequency")
     assert await pool.fetchval("SELECT count(*) FROM refunds") == 1
+
+
+async def test_escalation_ticket_deduplicated_per_session_and_reason(pool: asyncpg.Pool) -> None:
+    """System-executed offer + model-initiated call (or a retry) must not open two tickets for one issue."""
+    ctx = await make_ctx(pool)
+    args = {"reason_code": "policy_block", "summary": "wants $500"}
+    r1 = await execute("create_escalation_ticket", args, ctx)
+    r2 = await execute("create_escalation_ticket", {**args, "summary": "same issue, reworded"}, ctx)
+    assert r1.ok and r2.ok and r1.data and r2.data
+    assert r2.data["ticket_id"] == r1.data["ticket_id"] and r2.data["already_open"] is True
+    assert await pool.fetchval("SELECT count(*) FROM tickets") == 1
+    r3 = await execute(
+        "create_escalation_ticket", {"reason_code": "customer_request", "summary": "human"}, ctx
+    )
+    assert r3.data and r3.data["ticket_id"] != r1.data["ticket_id"]

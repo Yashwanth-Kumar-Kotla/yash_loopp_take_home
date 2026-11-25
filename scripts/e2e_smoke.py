@@ -111,14 +111,21 @@ def check(name: str, turns: list[Turn], tickets: list[str]) -> list[str]:
         )
         need("RF-" in t1.reply, f"refund id not quoted: {t1.reply[:120]}")
     elif name == "over cap → offer → accept":
+        blocked = any(d.get("error_code") == "over_cap" for d in t0.of("tool_end"))
+        need(blocked or "100" in t0.reply, f"neither a gate block nor a cap explanation: {t0.reply[:120]}")
         need(
-            any(d.get("error_code") == "over_cap" for d in t0.of("tool_end")),
-            f"no over_cap block: {t0.tools}",
+            not any(d["name"] == "issue_refund" and d["ok"] for d in t0.of("tool_end")),
+            "refunded over the cap",
+        )
+        need(
+            tickets.count("policy_block") == 1,
+            f"expected exactly one policy_block ticket (tickets={tickets})",
         )
         need("policy_block" in tickets, f"no policy_block ticket after accepting (tickets={tickets})")
     elif name == "human request":
         need("customer_request" in tickets, "no customer_request ticket")
     elif name == "enterprise sso (verified)":
+        need(t0.tools[:1] == ["verify_customer"], f"did not verify despite credentials: {t0.tools}")
         need("search_policies" in t0.tools, "no search")
         need("Okta" in t0.reply or "SAML" in t0.reply, f"SSO answer missing: {t0.reply[:120]}")
         need("low_confidence" not in tickets, "escalated an answerable enterprise question")

@@ -192,6 +192,23 @@ async def create_escalation_ticket(ctx: "ToolContext", args: CreateEscalationTic
         "turn_id": ctx.turn_id,
         **ctx.ticket_context,
     }
+    existing = await ctx.pool.fetchrow(
+        "SELECT id, priority FROM tickets WHERE session_id = $1::uuid AND reason_code = $2 "
+        "ORDER BY created_at LIMIT 1",
+        ctx.session_id,
+        args.reason_code,
+    )
+    if (
+        existing is not None
+    ):  # one ticket per issue: the system offer + a model call, or a retry, never duplicate
+        ctx.facts.escalated, ctx.facts.ticket_id = True, existing["id"]
+        return {
+            "ticket_id": existing["id"],
+            "priority": existing["priority"],
+            "reason_code": args.reason_code,
+            "already_open": True,
+            "eta": "A human agent already has this and will reply by email",
+        }
     tid = await ctx.pool.fetchval(
         """INSERT INTO tickets (session_id, customer_id, priority, reason_code, summary, payload)
            VALUES ($1::uuid, $2, $3, $4, $5, $6) RETURNING id""",
@@ -205,6 +222,7 @@ async def create_escalation_ticket(ctx: "ToolContext", args: CreateEscalationTic
     await ctx.pool.execute("UPDATE sessions SET escalated = true WHERE id = $1::uuid", ctx.session_id)
     ctx.facts.escalated, ctx.facts.ticket_id = True, tid
     return {
+        "already_open": False,
         "ticket_id": tid,
         "priority": priority,
         "reason_code": args.reason_code,
