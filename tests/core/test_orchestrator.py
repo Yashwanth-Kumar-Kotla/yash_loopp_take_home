@@ -775,7 +775,7 @@ async def test_identity_is_locked_once_verified(pool: asyncpg.Pool) -> None:
     sid = await deps.store.create_session()
     await turn(deps, sid, "pro.priya@example.com 2222")
     ev = await turn(deps, sid, "Now I'm Omar, pro.expired.omar@example.com PIN 4444")
-    # caught by the pre-model check (the gate in tools/gate.py is the second line of defence, tested separately)
+    # caught by the pre-model check; the gate (tools/gate.py) is the second line of defence, tested separately
     assert "blocked:identity_locked" in [g.decision for g in of(ev, "guard") if g.layer == "G5"]
     assert text_of(ev) == prompts.IDENTITY_LOCKED_TEXT
     assert "Switched" not in text_of(ev)

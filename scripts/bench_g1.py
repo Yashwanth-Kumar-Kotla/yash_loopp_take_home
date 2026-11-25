@@ -31,6 +31,19 @@ CASES = [
     ("no, don't do that", "deny"),
 ]
 
+# needs_account: must be true only for THIS customer's own records/status
+ACCOUNT_CASES = [
+    ("How much can I get refunded on the Pro plan?", False),
+    ("How do I reset my password?", False),
+    ("Can I pay by wire transfer?", False),
+    ("What does my plan include?", True),
+    ("Did you refund my order?", True),
+    ("Is it active? You just refunded it, right?", True),
+    ("What plan am I on?", True),
+    ("Is my contract still active?", True),
+    ("What's the status of my ticket?", True),
+]
+
 
 async def run(client: LLMClient, model: str, rounds: int) -> tuple[list[float], int, int]:
     lat: list[float] = []
@@ -50,6 +63,8 @@ async def run(client: LLMClient, model: str, rounds: int) -> tuple[list[float], 
             lat.append((time.perf_counter() - t0) * 1000)
             total += 1
             correct += intent == want
+            if intent != want:
+                print(f"  miss: {text!r} → {intent} (want {want})")
     return lat, correct, total
 
 
@@ -68,6 +83,18 @@ async def main() -> None:
         print(
             f"| {m} | {statistics.median(s):.0f} | {s[int(len(s) * 0.95) - 1]:.0f} | {s[-1]:.0f} | {ok}/{n} |"
         )
+    print("\n| model | needs_account accuracy | misses |\n|---|---|---|")
+    for m in a.models:
+        misses = []
+        for text, want in ACCOUNT_CASES:
+            msgs = [
+                {"role": "system", "content": G1_PROMPT},
+                {"role": "user", "content": f"Customer's latest message: {text!r}"},
+            ]
+            got, _ = await client.complete_json(msgs, IntentResult, timeout_s=10, model=m)
+            if got.needs_account != want:
+                misses.append(text)
+        print(f"| {m} | {len(ACCOUNT_CASES) - len(misses)}/{len(ACCOUNT_CASES)} | {misses} |")
 
 
 if __name__ == "__main__":
