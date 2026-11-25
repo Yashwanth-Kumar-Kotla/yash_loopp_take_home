@@ -272,3 +272,12 @@ async def test_invented_email_rejected_without_using_an_attempt(pool: asyncpg.Po
     assert r.error and r.error.code == "credentials_not_provided"
     assert "email" in r.error.message
     assert ctx.facts.pin_attempts == 0
+
+
+async def test_name_passed_as_email_is_reported_as_missing_email(pool: asyncpg.Pool) -> None:
+    ctx = await make_ctx(pool)
+    ctx.customer_text = "I am Priya Patel and my PIN is 2222"
+    r = await execute("verify_customer", {"email": "Priya Patel", "pin": "2222"}, ctx)
+    assert r.error and r.error.code == "credentials_not_provided"
+    assert r.data == {"missing": ["email"]}
+    assert ctx.facts.pin_attempts == 0

@@ -159,6 +159,20 @@ async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> Tool
     try:
         args = spec.args_model.model_validate(raw_args)
     except ValidationError as e:
+        if name == "verify_customer" and ctx.customer_text is not None:
+            # A name passed as the email, or a non-4-digit PIN, means the customer hasn't given it yet.
+            bad = {str(err["loc"][0]) for err in e.errors() if err["loc"]}
+            missing = [label for field, label in (("email", "email"), ("pin", "PIN")) if field in bad]
+            if missing:
+                return done(
+                    False,
+                    data={"missing": missing},
+                    error=_err(
+                        "credentials_not_provided",
+                        f"The customer has not provided a valid {' and '.join(missing)}. "
+                        "Ask for it; never guess.",
+                    ),
+                )
         msg = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
         return done(False, error=_err("invalid_args", msg))
 
