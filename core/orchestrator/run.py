@@ -44,6 +44,7 @@ from core.orchestrator.events import (
 from core.orchestrator.guards import check_grounding, cited_chunks, classify_intent, has_citation
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
+from core.tools.gate import latest_pin, missing_credentials, spoken_email
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
@@ -194,6 +195,8 @@ class _Turn:
         self.needs_account = False  # G1: answer requires live account data → lookup THIS turn is mandatory
         self.account_checked = False
         self.force_tool: str | None = None
+        self.needs_kb = False  # G1: the answer states policy/how-to facts → a search this turn is mandatory
+        self.kb_forced = False
         self.identity_locked = False
         self.missing_creds: list[str] = []  # verification refused: the customer hasn't given these yet
         self.verify_failed_left: int | None = None  # verification attempted and didn't match
@@ -312,14 +315,15 @@ class _Turn:
                     chaos=self.chaos,
                 )
             )
-            if self.d.parallel_g1 and pending is None
+            if self.d.parallel_g1 and pending is None and self.facts.email_to_confirm is None
             else None
         )
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
-            intent, needs_account, usage, timed_out = await classify_intent(
+            g1, usage, timed_out = await classify_intent(
                 self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
             )
-            s.set(intent=intent, needs_account=needs_account, timed_out=timed_out)
+            intent, needs_account = g1.intent, g1.needs_account
+            s.set(intent=intent, needs_account=needs_account, needs_kb=g1.needs_kb, timed_out=timed_out)
         if usage:
             self.usages.append(usage)
 
@@ -337,7 +341,37 @@ class _Turn:
             async for ev in self._say(copy[(intent, self.mode)]):
                 yield ev
             return
+        if intent in ("assistant_identity", "audio_issue"):
+            yield GuardEvent(layer="G1", decision=intent)
+            voice = self.mode == "voice"
+            friendly = {
+                "assistant_identity": prompts.IDENTITY_VOICE if voice else prompts.IDENTITY_TEXT,
+                "audio_issue": prompts.REPAIR_VOICE if voice else prompts.REPAIR_TEXT,
+            }[intent]
+            async for ev in self._say(friendly):
+                yield ev
+            return
         yield GuardEvent(layer="G1", decision=intent, detail="classifier timeout" if timed_out else None)
+
+        # Voice read-back answer: "yes" → verify with the confirmed email; "no" → ask again.
+        if self.facts.email_to_confirm is not None:
+            email, self.facts.email_to_confirm = self.facts.email_to_confirm, None
+            if intent == "deny":
+                async for ev in self._say(prompts.READBACK_REJECTED_VOICE):
+                    yield ev
+                return
+            if intent == "affirm":
+                self.facts.email_confirmed = email
+                pin = latest_pin("\n".join(m.content for m in self.history if m.role == "user"))
+                if pin:
+                    async for ev in self._run_tool(
+                        "verify_customer", {"email": email, "pin": pin}, f"readback_{self.ctx.turn_id[:8]}"
+                    ):
+                        yield ev
+                    if self.escalate_reason:  # 3rd failed PIN
+                        async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
+                            yield ev
+                        return
 
         if intent == "human_request":
             async for ev in self._escalate("customer_request", f"Customer asked for a human: {self.text}"):
@@ -347,6 +381,7 @@ class _Turn:
         # Account questions are answered from a LIVE lookup made this turn, never from memory (spec: the
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
+        self.needs_kb = g1.needs_kb and intent == "in_scope"
         if self.needs_account and self.facts.verified_customer_id:
             if prefetch is not None:  # the speculative step ran without the fresh account data
                 await prefetch.cancel()
@@ -379,7 +414,11 @@ class _Turn:
                 return
             # Hold the answer back (never stream it) until it is safe: G3 must pass in the verify band, and
             # an account answer must be based on a lookup made this turn.
-            buffer = self.needs_g3 or (self.needs_account and not self.account_checked)
+            buffer = (
+                self.needs_g3
+                or (self.needs_account and not self.account_checked)
+                or (self.needs_kb and not self.searched and not self.kb_forced)
+            )
             forced = (
                 {"type": "function", "function": {"name": self.force_tool}} if self.force_tool else "auto"
             )
@@ -426,6 +465,10 @@ class _Turn:
                     args = json.loads(call_args or "{}")
                 except json.JSONDecodeError:
                     args = {"__unparseable__": call_args}
+                if call_name == "verify_customer" and self._needs_readback(args):
+                    async for ev in self._readback(args, call_id or f"call_{step}", preamble=text):
+                        yield ev
+                    return
                 async for ev in self._run_tool(call_name, args, call_id or f"call_{step}", preamble=text):
                     yield ev
                 if self.escalate_reason:
@@ -452,6 +495,12 @@ class _Turn:
                     self.force_tool = (
                         "get_account_overview"  # just verified: fetch live data before answering
                     )
+                continue
+
+            if self.needs_kb and not self.searched and not self.kb_forced:
+                # A policy/how-to answer must come from retrieval, not the model's own knowledge.
+                self.kb_forced = True
+                self.force_tool = "search_policies"
                 continue
 
             if self.needs_account and not self.account_checked:
@@ -647,12 +696,57 @@ class _Turn:
         the in-memory history, so it is never stored or re-sent to the model on later turns."""
         if not re.fullmatch(r"\d{4}", pin):
             return
-        await self.d.store.mask_in_turn(self.ctx.session_id, self.ctx.turn_id, pin)
+        await self.d.store.mask_in_session(self.ctx.session_id, pin)
         word = re.compile(rf"\b{pin}\b")
         self.text = word.sub("****", self.text)
         for m in self.history:
             if m.role == "user" and pin in m.content:
                 m.content = word.sub("****", m.content)
+
+    def _needs_readback(self, args: dict[str, Any]) -> bool:
+        """Voice only: verify an email only after reading it back and hearing "yes" (speech-to-text often
+        mishears emails). Skipped when the customer hasn't actually given the credentials (provenance error
+        is clearer) or already confirmed this email."""
+        if self.mode != "voice" or not isinstance(args.get("email"), str) or "@" not in args["email"]:
+            return False
+        said = "\n".join(m.content for m in self.history if m.role == "user")
+        if missing_credentials(args["email"], str(args.get("pin", "")), session_text=said):
+            return False
+        return str(args["email"]).lower() != (self.facts.email_confirmed or "").lower()
+
+    async def _readback(
+        self, args: dict[str, Any], call_id: str, *, preamble: str
+    ) -> AsyncGenerator[AgentEvent, None]:
+        email = str(args["email"]).lower()
+        self.facts.email_to_confirm = email
+        yield GuardEvent(
+            layer="G5", decision="needs_email_confirmation", detail="voice read-back before verifying"
+        )
+        # keep the tool-call history valid for the model; the PIN stays in the customer's message (unused)
+        await self._persist(
+            StoredMessage(
+                role="assistant",
+                mode=self.mode,
+                content=preamble.strip(),
+                tool_name="verify_customer",
+                tool_call_id=call_id,
+                tool_args={"email": email, "pin": "****"},
+            )
+        )
+        await self._persist(
+            StoredMessage(
+                role="tool",
+                mode=self.mode,
+                tool_name="verify_customer",
+                tool_call_id=call_id,
+                tool_result={
+                    "ok": False,
+                    "error": {"code": "needs_email_confirmation", "message": "Read the email back first."},
+                },
+            )
+        )
+        async for ev in self._say(prompts.READBACK_VOICE.format(email=spoken_email(email))):
+            yield ev
 
     def _verify_copy(self) -> str:
         """Say exactly why we can't answer yet: missing credential, failed match, or not verified."""

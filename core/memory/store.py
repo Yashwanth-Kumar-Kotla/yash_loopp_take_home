@@ -172,6 +172,18 @@ class MemoryStore:
             spoken_text,
         )
 
+    async def mask_in_session(self, session_id: str, secret: str) -> None:
+        """Scrub a used secret (PIN) from every user message of the session (it may have been said in an
+        earlier turn, e.g. before a voice read-back)."""
+        if not secret.isdigit():
+            return
+        await self.pool.execute(
+            r"""UPDATE messages SET content = regexp_replace(content, '\m' || $2 || '\M', '****', 'g')
+               WHERE session_id = $1::uuid AND role = 'user'""",
+            session_id,
+            secret,
+        )
+
     async def mask_in_turn(self, session_id: str, turn_id: str, secret: str) -> None:
         """Replace a used secret (the support PIN) in this turn's user messages with ****."""
         if not secret.isdigit():

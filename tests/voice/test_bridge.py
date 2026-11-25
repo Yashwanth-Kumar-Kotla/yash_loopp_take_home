@@ -200,3 +200,37 @@ async def test_metrics_eou_to_span() -> None:
     )
     kind, name, ms, attrs = to_span(tts)  # type: ignore[misc]
     assert kind == "tts" and attrs["ttfb_ms"] == 110 and attrs["characters"] == 64
+
+
+async def test_filler_counts_from_turn_start_when_a_tool_starts_late() -> None:
+    """Live test: G1 took ~950 ms before the first tool; a filler timed from tool start came too late."""
+    out = await collect(
+        events_to_speech(
+            scripted(
+                0.12,
+                ToolStartEvent(name="verify_customer", label="V"),
+                0.05,
+                ToolEndEvent(name="verify_customer", ok=True, duration_ms=1),
+                TokenEvent(text="Hi."),
+                END,
+            ),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.1,
+        )
+    )
+    assert out[0] == prompts.FILLER["verify_customer"] + " "  # spoken as soon as the (late) tool starts
+
+
+async def test_no_filler_for_fast_tool_turns() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(ToolStartEvent(name="search_policies", label="S"), TokenEvent(text="Quick."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.2,
+        )
+    )
+    assert out == ["Quick."]

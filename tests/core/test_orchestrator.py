@@ -65,7 +65,10 @@ class FakeLLM:
         if isinstance(tool_choice, dict):  # forced tool call: the model must call exactly this tool
             name = tool_choice["function"]["name"]
             self.forced.append(name)
-            yield ToolCallDelta(index=0, id=f"call_{self.calls}", name=name, args_fragment="{}")
+            forced_args = {"query": "forced lookup"} if name == "search_policies" else {}
+            yield ToolCallDelta(
+                index=0, id=f"call_{self.calls}", name=name, args_fragment=json.dumps(forced_args)
+            )
             yield Done(finish_reason="tool_calls", model=self.model)
             return
         step = self.steps.pop(0) if self.steps else "OK."
@@ -99,8 +102,10 @@ class FakeLLM:
             await asyncio.sleep(self.g1_delay)
         if schema.__name__ == "IntentResult":
             raw = self.intents.pop(0) if self.intents else "in_scope"
-            intent, _, flag = raw.partition("+")  # "in_scope+account" → needs_account
-            return schema.model_validate({"intent": intent, "needs_account": flag == "account"}), u
+            intent, *flags = raw.split("+")  # "in_scope+account", "in_scope+kb"
+            return schema.model_validate(
+                {"intent": intent, "needs_account": "account" in flags, "needs_kb": "kb" in flags}
+            ), u
         if schema.__name__ == "GroundingResult":
             return schema.model_validate(
                 {"supported": self.grounded, "unsupported_claims": [] if self.grounded else ["made-up claim"]}
@@ -685,6 +690,10 @@ async def test_interrupted_turn_still_persists_facts(pool: asyncpg.Pool) -> None
     llm = FakeLLM([VERIFY, "You're verified, Priya. Your plan includes many great features and..."])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
+    from core.tools.schemas import SessionFacts
+
+    # the email was already read back and confirmed (voice read-back is tested separately)
+    await deps.store.save_facts(sid, SessionFacts(email_confirmed="pro.priya@example.com"))
     tid = str(uuid.uuid4())
     gen = run_turn(
         TurnContext(session_id=sid, turn_id=tid, mode="voice", preemptive=False, deps=deps),
@@ -841,3 +850,82 @@ async def test_failed_verification_says_it_failed_with_attempts_left(pool: async
 
 async def test_voice_prompt_asks_to_read_back_email() -> None:
     assert "read back" in prompts.VOICE_RULES.lower()
+
+
+# ---------------------------------------------------------------- voice-test round 2 fixes
+
+
+async def test_policy_answer_without_retrieval_forces_a_search(pool: asyncpg.Pool) -> None:
+    """Live voice test: 'How do I reset my password?' was answered from the model's own knowledge."""
+    llm = FakeLLM(
+        ["Use the Forgot password link.", "Use Forgot password on the sign-in page [c1]."],
+        intents=["in_scope+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How do I reset my password?")
+    assert llm.forced == ["search_policies"]
+    assert [e.name for e in of(ev, "tool_start")] == ["search_policies"]
+    assert text_of(ev) == "Use Forgot password on the sign-in page [c1]."  # the ungrounded draft never shows
+
+
+async def test_policy_answer_with_retrieval_is_not_forced(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(
+        [("search_policies", {"query": "reset password"}), "Use Forgot password [c1]."],
+        intents=["in_scope+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "How do I reset my password?")
+    assert llm.forced == []
+
+
+async def test_voice_reads_back_email_before_verifying(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "You're verified, Priya."], intents=["in_scope", "affirm"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "My email is pro.priya@example.com and my PIN is 2222", mode="voice")
+    assert text_of(ev) == prompts.READBACK_VOICE.format(email="pro dot priya at example dot com")
+    facts = (await deps.store.load(sid)).facts
+    assert facts.verified_customer_id is None and facts.pin_attempts == 0
+    ev2 = await turn(deps, sid, "yes", mode="voice")
+    assert of(ev2, "tool_end")[0].name == "verify_customer" and of(ev2, "tool_end")[0].ok
+    assert (await deps.store.load(sid)).facts.verified_customer_id == "CUS-002"
+    rows = await pool.fetch("SELECT content FROM messages WHERE session_id = $1::uuid AND role = 'user'", sid)
+    assert all("2222" not in r["content"] for r in rows)  # scrubbed once actually used
+
+
+async def test_voice_readback_rejected_asks_again(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY], intents=["in_scope", "deny"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "My email is pro.priya@example.com and my PIN is 2222", mode="voice")
+    ev = await turn(deps, sid, "no, that's wrong", mode="voice")
+    assert text_of(ev) == prompts.READBACK_REJECTED_VOICE
+    assert (await deps.store.load(sid)).facts.email_to_confirm is None
+
+
+async def test_text_mode_has_no_readback(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "Verified."])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "pro.priya@example.com PIN 2222", mode="text")
+    assert of(ev, "tool_end")[0].ok
+
+
+@pytest.mark.parametrize(
+    ("intent", "mode", "copy"),
+    [
+        ("assistant_identity", "text", "IDENTITY_TEXT"),
+        ("assistant_identity", "voice", "IDENTITY_VOICE"),
+        ("audio_issue", "voice", "REPAIR_VOICE"),
+        ("audio_issue", "text", "REPAIR_TEXT"),
+    ],
+)
+async def test_identity_and_audio_repair_copy(pool: asyncpg.Pool, intent: str, mode: str, copy: str) -> None:
+    llm = FakeLLM([], intents=[intent])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "what's your name?", mode=mode)
+    assert text_of(ev) == getattr(prompts, copy)
+    assert of(ev, "tool_start") == [] and await tickets(pool) == []

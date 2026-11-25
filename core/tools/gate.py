@@ -211,3 +211,15 @@ def missing_credentials(email: str, pin: str, *, session_text: str) -> list[str]
     if not re.search(rf"(?<!\d){re.escape(pin)}(?!\d)", said):
         missing.append("PIN")
     return missing
+
+
+def spoken_email(email: str) -> str:
+    """pro.priya@example.com → "pro dot priya at example dot com" (for voice read-back)."""
+    local, _, domain = email.lower().partition("@")
+    return f"{local.replace('.', ' dot ')} at {domain.replace('.', ' dot ')}"
+
+
+def latest_pin(session_text: str) -> str | None:
+    """The most recent unused 4-digit PIN the customer said (used PINs are scrubbed to ****)."""
+    pins = re.findall(r"(?<!\d)\d{4}(?!\d)", _spoken_to_written(session_text))
+    return pins[-1] if pins else None

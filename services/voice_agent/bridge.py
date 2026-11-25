@@ -17,7 +17,9 @@ from core.orchestrator import prompts
 from core.orchestrator.events import AgentEvent
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
-FILLER_AFTER_S = 0.7
+# Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
+# filler timed from the tool's start came too late and the customer spoke into the silence.
+FILLER_AFTER_S = 0.4
 _DONE = object()
 
 
@@ -46,15 +48,16 @@ async def events_to_speech(
             queue.put_nowait(_DONE)
 
     task = asyncio.create_task(pump())
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     spoke = filler_done = False
     last_tool: str | None = None
     try:
         while True:
             waiting_on_tool = last_tool is not None and not spoke and not filler_done
+            remaining = max(0.0, filler_after_s - (loop.time() - started))
             try:
-                item = await (
-                    asyncio.wait_for(queue.get(), filler_after_s) if waiting_on_tool else queue.get()
-                )
+                item = await (asyncio.wait_for(queue.get(), remaining) if waiting_on_tool else queue.get())
             except TimeoutError:
                 filler_done = True
                 yield prompts.FILLER.get(last_tool or "", "One moment.") + " "

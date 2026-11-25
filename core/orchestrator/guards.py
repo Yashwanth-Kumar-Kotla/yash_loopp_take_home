@@ -9,7 +9,17 @@ from pydantic import BaseModel
 from core.orchestrator import prompts
 from core.pricing import Usage
 
-Intent = Literal["in_scope", "out_of_scope", "chitchat", "abusive", "human_request", "affirm", "deny"]
+Intent = Literal[
+    "in_scope",
+    "out_of_scope",
+    "chitchat",
+    "abusive",
+    "human_request",
+    "affirm",
+    "deny",
+    "assistant_identity",
+    "audio_issue",
+]
 G1_TIMEOUT_S = 1.5
 G3_TIMEOUT_S = 3.0
 _CITE = re.compile(r"\[c(\d+)\]")
@@ -18,6 +28,7 @@ _CITE = re.compile(r"\[c(\d+)\]")
 class IntentResult(BaseModel):
     intent: Intent
     needs_account: bool  # answering requires THIS customer's live account data (orders, refunds, plan…)
+    needs_kb: bool  # answering states Nimbus policy / how-to facts → must come from search_policies
 
 
 class GroundingResult(BaseModel):
@@ -37,8 +48,8 @@ class JsonLLM(Protocol):
 
 async def classify_intent(
     llm: JsonLLM, model: str, user_text: str, last_assistant: str | None, awaiting_confirmation: bool
-) -> tuple[Intent, bool, Usage | None, bool]:
-    """Returns (intent, needs_account, usage, timed_out). On timeout or error we fail OPEN to in_scope: the
+) -> tuple[IntentResult, Usage | None, bool]:
+    """Returns (IntentResult, usage, timed_out). On timeout or error we fail OPEN to in_scope: the
     downstream guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier
     must not block a real customer."""
     context = f"Assistant's last message: {last_assistant!r}\n" if last_assistant else ""
@@ -50,9 +61,9 @@ async def classify_intent(
     ]
     try:
         result, usage = await llm.complete_json(msgs, IntentResult, timeout_s=G1_TIMEOUT_S, model=model)
-        return result.intent, result.needs_account, usage, False
+        return result, usage, False
     except Exception:  # noqa: BLE001 - fail open by design, see docstring
-        return "in_scope", False, None, True
+        return IntentResult(intent="in_scope", needs_account=False, needs_kb=False), None, True
 
 
 async def check_grounding(
