@@ -83,3 +83,9 @@ body {
 .prose-agent code { font-family: var(--font-plex-mono); font-size: 0.86em; background: var(--paper-2); padding: 0.05em 0.3em; border-radius: 3px; }
 
 ::selection { background: var(--signal-soft); }
+
+/* LiveKit BarVisualizer inside the dark call bar: signal-orange when the agent speaks */
+.voice-bars .lk-audio-bar-visualizer { gap: 4px; background: transparent; height: 100%; }
+.voice-bars .lk-audio-bar-visualizer > .lk-audio-bar { width: 6px; border-radius: 3px; background-color: rgba(243, 240, 232, 0.25); }
+.voice-bars .lk-audio-bar-visualizer > .lk-audio-bar.lk-highlighted,
+.voice-bars .lk-audio-bar-visualizer[data-lk-va-state="speaking"] > .lk-audio-bar { background-color: var(--signal); }

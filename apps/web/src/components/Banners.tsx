@@ -58,6 +58,14 @@ export function Banners({ banners, onDismiss }: { banners: Banner[]; onDismiss: 
                 {close}
               </div>
             );
+          case "info":
+            return (
+              <div key={b.id} className={`${base} border-rule bg-card text-ink-2`}>
+                <span className="font-mono text-[11px] uppercase tracking-wider text-muted">Voice ended</span>
+                <span>{b.message}</span>
+                {close}
+              </div>
+            );
           case "budget":
           case "error":
             return (

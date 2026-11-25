@@ -1,0 +1,132 @@
+"use client";
+
+// The call bar: replaces the composer while voice is live. Audio runs over WebRTC (LiveKit); the agent's
+// events arrive over the data channel and go into the SAME reducer as chat, so the execution rail, citations
+// and banners work identically in voice.
+import {
+  BarVisualizer,
+  LiveKitRoom,
+  RoomAudioRenderer,
+  useDataChannel,
+  useLocalParticipant,
+  useTrackVolume,
+  useTranscriptions,
+  useVoiceAssistant,
+} from "@livekit/components-react";
+import type { LocalAudioTrack } from "livekit-client";
+import { useMemo } from "react";
+import { parseVoiceEnvelope, type VoiceEvent } from "@/lib/events";
+
+export type VoiceConn = { token: string; url: string };
+
+const STATE_COPY: Record<string, string> = {
+  connecting: "Connecting…",
+  initializing: "Starting agent…",
+  listening: "Listening",
+  thinking: "Thinking",
+  speaking: "Speaking",
+  idle: "Ready",
+  disconnected: "Disconnected",
+};
+
+export function VoicePanel({
+  conn,
+  onEvent,
+  onEnd,
+  onFail,
+}: {
+  conn: VoiceConn;
+  onEvent: (turnId: string | null, ev: VoiceEvent) => void;
+  onEnd: () => void;
+  onFail: (message: string) => void;
+}) {
+  return (
+    <LiveKitRoom
+      serverUrl={conn.url}
+      token={conn.token}
+      connect
+      audio
+      video={false}
+      onDisconnected={onEnd}
+      onMediaDeviceFailure={() =>
+        onFail("Microphone unavailable. Allow microphone access in your browser's site settings, then switch to Voice again.")
+      }
+      onError={(e) => {
+        // Our own teardown (after a mic failure or "End call") surfaces as an error too; don't let it
+        // replace the real reason with a generic one.
+        if (/client initiated disconnect/i.test(e.message)) return;
+        onFail(`Voice connection failed: ${e.message}`);
+      }}
+    >
+      <RoomAudioRenderer />
+      <CallBar onEvent={onEvent} onEnd={onEnd} />
+    </LiveKitRoom>
+  );
+}
+
+function CallBar({ onEvent, onEnd }: { onEvent: (turnId: string | null, ev: VoiceEvent) => void; onEnd: () => void }) {
+  const { state, audioTrack, agent } = useVoiceAssistant();
+  const { localParticipant, microphoneTrack, isMicrophoneEnabled } = useLocalParticipant();
+  const micVolume = useTrackVolume(microphoneTrack?.track as LocalAudioTrack | undefined);
+  const transcriptions = useTranscriptions();
+
+  useDataChannel("agent-events", (msg) => {
+    const parsed = parseVoiceEnvelope(msg.payload);
+    if (parsed) onEvent(parsed.turnId, parsed.ev);
+  });
+
+  // live captions: the latest line from each side (user lines are interim while you speak)
+  const captions = useMemo(() => {
+    const mine = localParticipant.identity;
+    const last = (pred: (id: string) => boolean) =>
+      [...transcriptions].reverse().find((t) => pred(t.participantInfo.identity))?.text ?? "";
+    return { user: last((id) => id === mine), agent: last((id) => id === agent?.identity) };
+  }, [transcriptions, localParticipant.identity, agent?.identity]);
+
+  const live = state === "speaking" || state === "thinking";
+  return (
+    <div className="rise flex items-center gap-5 rounded-xl border border-ink/15 bg-ink px-5 py-3.5 text-paper shadow-[0_18px_40px_-20px_rgba(22,20,15,0.6)]">
+      <div className="flex w-[150px] shrink-0 flex-col items-start gap-1.5">
+        <div className="voice-bars h-9 w-full">
+          <BarVisualizer state={state} track={audioTrack} barCount={9} options={{ minHeight: 3 }} />
+        </div>
+        <div className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-[0.16em]">
+          <span className={`h-1.5 w-1.5 rounded-full ${live ? "bg-signal pulse-dot" : "bg-ok"}`} />
+          {STATE_COPY[state] ?? state}
+        </div>
+      </div>
+
+      <div className="min-w-0 flex-1 space-y-1">
+        <p className="truncate text-[13px] text-paper/90" title={captions.agent}>
+          <span className="mr-2 font-mono text-[10.5px] uppercase tracking-wider text-signal">agent</span>
+          {captions.agent || <span className="text-paper/40">…</span>}
+        </p>
+        <p className="truncate text-[13px] text-paper/70" title={captions.user}>
+          <span className="mr-2 font-mono text-[10.5px] uppercase tracking-wider text-paper/50">you</span>
+          {captions.user || <span className="text-paper/40">Speak any time. Interrupt whenever you like.</span>}
+        </p>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2.5">
+        <div className="flex h-8 items-end gap-[3px]" aria-label="Your microphone level" title="Your microphone level">
+          {[0.08, 0.2, 0.35, 0.5, 0.7].map((t) => (
+            <span
+              key={t}
+              className={`w-[3px] rounded-full transition-all duration-75 ${isMicrophoneEnabled && micVolume > t ? "bg-paper" : "bg-paper/20"}`}
+              style={{ height: `${8 + t * 28}px` }}
+            />
+          ))}
+        </div>
+        <button
+          onClick={() => void localParticipant.setMicrophoneEnabled(!isMicrophoneEnabled)}
+          className="rounded-md border border-paper/20 px-2.5 py-1.5 font-mono text-[11.5px] hover:border-paper/50"
+        >
+          {isMicrophoneEnabled ? "Mute" : "Unmute"}
+        </button>
+        <button onClick={onEnd} className="rounded-md bg-signal px-3 py-1.5 font-mono text-[11.5px] text-paper hover:brightness-110">
+          End call
+        </button>
+      </div>
+    </div>
+  );
+}

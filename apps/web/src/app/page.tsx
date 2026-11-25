@@ -5,7 +5,19 @@ import { Banners } from "@/components/Banners";
 import { Composer } from "@/components/Composer";
 import { ChaosMenu, ModeToggle, PersonaPicker, SessionMeter } from "@/components/Header";
 import { MessageBubble } from "@/components/MessageBubble";
-import { ApiError, chaosEnabled, createSession, getPersonas, resetDemo, setChaos, streamChat, type Persona } from "@/lib/api";
+import {
+  ApiError,
+  chaosEnabled,
+  createSession,
+  getMessages,
+  getPersonas,
+  getVoiceToken,
+  resetDemo,
+  setChaos,
+  streamChat,
+  type Persona,
+} from "@/lib/api";
+import { VoicePanel, type VoiceConn } from "@/components/VoicePanel";
 import { initialState, reduce } from "@/state/conversation";
 
 const SESSION_KEY = "nimbus.session";
@@ -25,6 +37,7 @@ export default function Console() {
   const [chaos, setChaosOn] = useState(false);
   const [draft, setDraft] = useState("");
   const [bootError, setBootError] = useState<string | null>(null);
+  const [voiceConn, setVoiceConn] = useState<VoiceConn | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const abort = useRef<AbortController | null>(null);
 
@@ -39,8 +52,14 @@ export default function Console() {
     (async () => {
       try {
         const saved = sessionStorage.getItem(SESSION_KEY);
-        if (saved) setSessionId(saved);
-        else await newSession();
+        if (saved) {
+          try {
+            dispatch({ type: "hydrate", messages: await getMessages(saved) }); // reload keeps the conversation
+            setSessionId(saved);
+          } catch {
+            await newSession(); // stored session no longer exists (e.g. DB reset)
+          }
+        } else await newSession();
         setPersonas(await getPersonas());
         setChaosOn(await chaosEnabled());
       } catch {
@@ -74,6 +93,37 @@ export default function Console() {
     [sessionId, state.busy, newSession],
   );
 
+  // voice ended from the server side (time limit, idle, provider failure) → drop the room
+  useEffect(() => {
+    if (state.mode === "text") setVoiceConn(null);
+  }, [state.mode]);
+
+  const switchMode = useCallback(
+    async (mode: "text" | "voice") => {
+      if (mode === "text") {
+        setVoiceConn(null);
+        dispatch({ type: "mode", mode });
+        return;
+      }
+      if (!sessionId) return;
+      try {
+        const conn = await getVoiceToken(sessionId);
+        setVoiceConn({ token: conn.token, url: conn.url });
+        dispatch({ type: "mode", mode: "voice" });
+      } catch (e) {
+        const err = e instanceof ApiError ? e : null;
+        const message =
+          err?.status === 429
+            ? `Voice limit reached for this session. Try again in ${err.retryAfter ?? 60}s, or keep chatting.`
+            : err?.status === 503
+              ? "Voice isn't configured on this server. Chat is fully available."
+              : "Couldn't start voice. Chat is still available.";
+        dispatch({ type: "voice_failed", message });
+      }
+    },
+    [sessionId],
+  );
+
   const rateLimited = state.banners.some((b) => b.kind === "rate_limited");
   const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
 
@@ -97,7 +147,7 @@ export default function Console() {
               }}
             />
           )}
-          <ModeToggle mode={state.mode} onChange={(mode) => dispatch({ type: "mode", mode })} voiceReady={false} />
+          <ModeToggle mode={state.mode} onChange={(mode) => void switchMode(mode)} voiceReady={!!sessionId && !state.busy} />
           <button
             onClick={() => void newSession()}
             disabled={state.busy}
@@ -151,13 +201,22 @@ export default function Console() {
 
       <footer className="border-t border-rule bg-paper/80 px-6 pb-5 pt-3 backdrop-blur">
         <div className="mx-auto max-w-[760px]">
-          <Composer
-            value={draft}
-            onChange={setDraft}
-            onSend={() => void send(draft)}
-            disabled={!sessionId || state.busy || rateLimited || state.mode === "voice"}
-            reason={state.mode === "voice" ? "Voice is live: chat input is paused" : rateLimited ? "Rate limited: wait for the countdown" : undefined}
-          />
+          {voiceConn ? (
+            <VoicePanel
+              conn={voiceConn}
+              onEvent={(turnId, ev) => dispatch({ type: "voice_event", turnId, ev })}
+              onEnd={() => void switchMode("text")}
+              onFail={(message) => dispatch({ type: "voice_failed", message })}
+            />
+          ) : (
+            <Composer
+              value={draft}
+              onChange={setDraft}
+              onSend={() => void send(draft)}
+              disabled={!sessionId || state.busy || rateLimited}
+              reason={rateLimited ? "Rate limited: wait for the countdown" : undefined}
+            />
+          )}
         </div>
       </footer>
     </div>

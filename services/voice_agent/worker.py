@@ -16,7 +16,16 @@ from contextlib import aclosing
 from typing import Any
 
 from livekit import agents
-from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, ModelSettings, llm
+from livekit.agents import (
+    Agent,
+    AgentServer,
+    AgentSession,
+    JobContext,
+    JobProcess,
+    ModelSettings,
+    TurnHandlingOptions,
+    llm,
+)
 from livekit.plugins import cartesia, deepgram, silero
 from livekit.plugins import openai as lk_openai
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
@@ -60,7 +69,8 @@ def prewarm(proc: JobProcess) -> None:
     )
 
 
-server = AgentServer(setup_fnc=prewarm)
+# 2 pre-warmed processes: no cold start on the first call, without the default 10 processes' RAM
+server = AgentServer(setup_fnc=prewarm, num_idle_processes=2)
 
 
 class SupportAgent(Agent):
@@ -110,16 +120,20 @@ def build_session(proc: JobProcess) -> AgentSession[Any]:
         # called; SupportAgent.llm_node replaces it with our orchestrator.
         llm=lk_openai.LLM(model=s.llm_model),
         tts=cartesia.TTS(model="sonic-3"),
-        turn_detection=MultilingualModel(),
-        min_endpointing_delay=0.4,
-        max_endpointing_delay=3.0,
-        allow_interruptions=True,
-        min_interruption_duration=0.5,
-        resume_false_interruption=True,
-        false_interruption_timeout=1.0,
-        # Off on purpose: llm_node can't tell a speculative run from the real one, so a write could run
-        # speculatively. Costs ~0.2–0.4 s per turn (README trade-off).
-        preemptive_generation=False,
+        turn_handling=TurnHandlingOptions(
+            turn_detection=MultilingualModel(),  # end-of-turn model: words, not just silence
+            endpointing={"mode": "fixed", "min_delay": 0.4, "max_delay": 3.0},
+            interruption={
+                "enabled": True,
+                "mode": "vad",  # self-contained barge-in detection (no extra hosted service)
+                "min_duration": 0.5,  # ignore coughs / short noises
+                "resume_false_interruption": True,  # resume if the "interruption" was just noise
+                "false_interruption_timeout": 1.0,
+            },
+            # Off on purpose: llm_node can't tell a speculative run from the real one, so a write could
+            # run speculatively. Costs ~0.2–0.4 s per turn (README trade-off).
+            preemptive_generation={"enabled": False},
+        ),
         user_away_timeout=15.0,
     )
 

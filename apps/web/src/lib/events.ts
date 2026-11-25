@@ -76,3 +76,25 @@ export function parseEvent(type: string, data: unknown): AgentEvent | null {
 
 // Gate codes = deliberate policy decisions (shown amber), not failures (shown red).
 export const FAILURE_CODES = new Set(["tool_failure", "verification_failed", "invalid_args", "unknown_tool"]);
+
+// ---- voice: the worker sends {turn_id, event} envelopes over the LiveKit data channel ("agent-events").
+// Same AgentEvents as chat, plus three voice-only lifecycle events.
+const VoiceOnly = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("turn_start"), text: z.string() }),
+  z.object({ type: z.literal("interrupted"), spoken: z.string() }),
+  z.object({ type: z.literal("voice_ended"), reason: z.string() }),
+]);
+export type VoiceOnlyEvent = z.infer<typeof VoiceOnly>;
+export type VoiceEvent = AgentEvent | VoiceOnlyEvent;
+
+export function parseVoiceEnvelope(payload: Uint8Array): { turnId: string | null; ev: VoiceEvent } | null {
+  try {
+    const raw = JSON.parse(new TextDecoder().decode(payload)) as { turn_id: string | null; event: unknown };
+    const v = VoiceOnly.safeParse(raw.event);
+    if (v.success) return { turnId: raw.turn_id, ev: v.data };
+    const a = AgentEventSchema.safeParse(raw.event);
+    return a.success ? { turnId: raw.turn_id, ev: a.data } : null;
+  } catch {
+    return null;
+  }
+}

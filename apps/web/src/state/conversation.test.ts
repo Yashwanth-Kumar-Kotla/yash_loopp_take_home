@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AgentEvent } from "@/lib/events";
+import type { AgentEvent, VoiceEvent } from "@/lib/events";
 import { initialState, reduce, type ConversationState } from "./conversation";
 
 const T = "turn-1";
@@ -145,5 +145,78 @@ describe("conversation reducer", () => {
       },
     });
     expect(s.spans.map((x) => x.id)).toEqual(["s1"]);
+  });
+});
+
+describe("voice events", () => {
+  const V = "voice-turn-1";
+  const voice = (s: ConversationState, ev: VoiceEvent) => reduce(s, { type: "voice_event", turnId: V, ev });
+
+  it("turn_start creates a voice user message + streaming agent message", () => {
+    const s = voice({ ...initialState, mode: "voice" }, { type: "turn_start", text: "refund my order" });
+    expect(s.messages.map((m) => [m.role, m.mode, m.text])).toEqual([
+      ["user", "voice", "refund my order"],
+      ["assistant", "voice", ""],
+    ]);
+    expect(s.busy).toBe(true);
+  });
+
+  it("agent events flow through the same reducer as chat", () => {
+    let s = voice({ ...initialState, mode: "voice" }, { type: "turn_start", text: "hi" });
+    s = voice(s, { type: "tool_start", name: "verify_customer", label: "Verifying account tier…", args: {} });
+    s = voice(s, { type: "token", text: "Hello Priya." });
+    const a = s.messages.find((m) => m.role === "assistant")!;
+    expect(a.steps[0].status).toBe("running");
+    expect(a.text).toBe("Hello Priya.");
+  });
+
+  it("interrupted keeps only what was heard and flags the message", () => {
+    let s = voice({ ...initialState, mode: "voice" }, { type: "turn_start", text: "hi" });
+    s = voice(s, { type: "token", text: "Your refund of seventy-nine dollars is on its way." });
+    s = voice(s, { type: "interrupted", spoken: "Your refund of seventy-nine" });
+    const a = s.messages.find((m) => m.role === "assistant")!;
+    expect(a.text).toBe("Your refund of seventy-nine");
+    expect(a.interrupted).toBe(true);
+    expect(a.status).toBe("done");
+    expect(s.busy).toBe(false);
+  });
+
+  it("voice upstream error → mode switches to text with banner", () => {
+    const s = reduce(
+      { ...initialState, mode: "voice" },
+      {
+        type: "voice_event",
+        turnId: null,
+        ev: { type: "error", kind: "upstream", retryable: false, user_message: "Voice unavailable — continuing in chat." },
+      },
+    );
+    expect(s.mode).toBe("text");
+    expect(s.banners).toContainEqual(expect.objectContaining({ kind: "error", message: "Voice unavailable — continuing in chat." }));
+  });
+
+  it("voice_ended → back to chat with an info banner", () => {
+    const s = reduce({ ...initialState, mode: "voice" }, { type: "voice_event", turnId: null, ev: { type: "voice_ended", reason: "time limit" } });
+    expect(s.mode).toBe("text");
+    expect(s.banners).toContainEqual(expect.objectContaining({ kind: "info", message: "time limit" }));
+  });
+
+  it("mic permission denied → banner with fix, mode stays text", () => {
+    const s = reduce({ ...initialState, mode: "voice" }, { type: "voice_failed", message: "Microphone blocked" });
+    expect(s.mode).toBe("text");
+    expect(s.banners).toContainEqual(expect.objectContaining({ kind: "error", message: "Microphone blocked" }));
+  });
+
+  it("hydrate restores the conversation after a reload, voice turns included", () => {
+    const s = reduce(initialState, {
+      type: "hydrate",
+      messages: [
+        { role: "user", mode: "text", content: "hi", interrupted: false },
+        { role: "assistant", mode: "voice", content: "Hello!", interrupted: true },
+      ],
+    });
+    expect(s.messages.map((m) => [m.role, m.mode, m.text, m.interrupted ?? false])).toEqual([
+      ["user", "text", "hi", false],
+      ["assistant", "voice", "Hello!", true],
+    ]);
   });
 });

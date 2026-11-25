@@ -42,6 +42,15 @@ export const chaosEnabled = () => json<{ enabled: boolean }>("/chaos").then((r) 
 export const setChaos = (sessionId: string, flags: Partial<Record<"fail_next_tool" | "llm_timeout_next" | "rate_limit_next", boolean>>) =>
   json(`/chaos/${sessionId}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(flags) });
 
+export type StoredMessage = { role: "user" | "assistant"; mode: "text" | "voice"; content: string; interrupted: boolean };
+export const getMessages = (sessionId: string) => json<StoredMessage[]>(`/sessions/${sessionId}/messages`);
+export const getVoiceToken = (sessionId: string) =>
+  json<{ token: string; url: string; room: string }>("/voice/token", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+
 export const resetDemo = () => json<{ ok: boolean }>("/demo/reset", { method: "POST" });
 
 /** Streams one chat turn. Retries once on a network error with the SAME turnId: the server replays a seen

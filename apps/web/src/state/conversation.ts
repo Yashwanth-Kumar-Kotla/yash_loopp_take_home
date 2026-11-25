@@ -1,5 +1,5 @@
 // One reducer turns the AgentEvent stream (chat SSE now, voice data channel in Task 16) into UI state.
-import { FAILURE_CODES, type AgentEvent, type Span } from "@/lib/events";
+import { FAILURE_CODES, type AgentEvent, type Span, type VoiceEvent } from "@/lib/events";
 
 export type StepStatus = "running" | "ok" | "failed" | "blocked" | "confirm";
 export type Step = {
@@ -26,6 +26,7 @@ export type UiMessage = {
   statusLabel?: string;
   error?: string;
   retryable?: boolean;
+  interrupted?: boolean;
   meta?: { ttftMs: number | null; latencyMs: number; costUsd: number };
 };
 
@@ -34,7 +35,8 @@ export type Banner =
   | { id: string; kind: "rate_limited"; retryAfter: number; until: number }
   | { id: string; kind: "busy"; message: string }
   | { id: string; kind: "budget"; message: string }
-  | { id: string; kind: "error"; message: string };
+  | { id: string; kind: "error"; message: string }
+  | { id: string; kind: "info"; message: string };
 
 export type ConversationState = {
   messages: UiMessage[];
@@ -51,6 +53,12 @@ export type Action =
   | { type: "request_failed"; turnId: string; status: number; message: string; retryAfter?: number }
   | { type: "dismiss_banner"; id: string }
   | { type: "mode"; mode: "text" | "voice" }
+  | { type: "voice_event"; turnId: string | null; ev: VoiceEvent }
+  | { type: "voice_failed"; message: string }
+  | {
+      type: "hydrate";
+      messages: { role: "user" | "assistant"; mode: "text" | "voice"; content: string; interrupted: boolean }[];
+    }
   | { type: "reset" };
 
 export const initialState: ConversationState = {
@@ -116,6 +124,26 @@ export function reduce(s: ConversationState, a: Action): ConversationState {
       return { ...s, mode: a.mode };
     case "reset":
       return { ...initialState, mode: s.mode };
+    case "voice_failed":
+      return addBanner({ ...s, mode: "text", busy: false }, { id: nid("b"), kind: "error", message: a.message });
+    case "hydrate":
+      return {
+        ...s,
+        messages: a.messages.map((m, i) => ({
+          id: nid("h"),
+          role: m.role,
+          turnId: `hydrated-${i}`,
+          text: m.content,
+          mode: m.mode,
+          status: "done",
+          steps: [],
+          guards: [],
+          citations: [],
+          interrupted: m.interrupted || undefined,
+        })),
+      };
+    case "voice_event":
+      return onVoice(s, a.turnId, a.ev);
   }
 }
 
@@ -196,5 +224,42 @@ function onEvent(s: ConversationState, turnId: string, ev: AgentEvent): Conversa
         },
       };
     }
+  }
+}
+
+function onVoice(s: ConversationState, turnId: string | null, ev: VoiceEvent): ConversationState {
+  switch (ev.type) {
+    case "turn_start": {
+      const tid = turnId ?? nid("v");
+      const base = { turnId: tid, mode: "voice" as const, steps: [], guards: [], citations: [] };
+      return {
+        ...s,
+        busy: true,
+        messages: [
+          ...s.messages,
+          { ...base, id: nid("u"), role: "user", text: ev.text, status: "done" },
+          { ...base, id: nid("a"), role: "assistant", text: "", status: "streaming" },
+        ],
+      };
+    }
+    case "interrupted":
+      if (!turnId) return s;
+      return updateAgent({ ...s, busy: false }, turnId, (m) => ({
+        ...m,
+        text: ev.spoken.trim() || m.text,
+        interrupted: true,
+        status: "done",
+        statusLabel: undefined,
+      }));
+    case "voice_ended":
+      return addBanner({ ...s, mode: "text", busy: false }, { id: nid("b"), kind: "info", message: ev.reason });
+    default:
+      if (turnId === null) {
+        // session-level failure (e.g. STT/TTS provider down): fall back to chat, keep the conversation
+        if (ev.type === "error")
+          return addBanner({ ...s, mode: "text", busy: false }, { id: nid("b"), kind: "error", message: ev.user_message });
+        return s;
+      }
+      return onEvent(s, turnId, ev);
   }
 }

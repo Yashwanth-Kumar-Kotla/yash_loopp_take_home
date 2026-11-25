@@ -127,7 +127,7 @@ export function ModeToggle({ mode, onChange, voiceReady }: { mode: "text" | "voi
           key={m}
           disabled={m === "voice" && !voiceReady}
           onClick={() => onChange(m)}
-          title={m === "voice" && !voiceReady ? "Voice mode is being wired up" : undefined}
+          title={m === "voice" && !voiceReady ? "Available when the agent is idle" : undefined}
           className={`rounded-[5px] px-3 py-1 ${mode === m ? "bg-ink text-paper" : "text-ink-2 hover:text-ink"} disabled:cursor-not-allowed disabled:opacity-40`}
         >
           {m === "text" ? "Chat" : "Voice"}
