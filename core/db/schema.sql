@@ -63,7 +63,8 @@ CREATE TABLE documents (
   doc_type          TEXT NOT NULL,
   applies_to_tiers  TEXT[] NOT NULL,
   version           TEXT NOT NULL,
-  effective_date    DATE NOT NULL
+  effective_date    DATE NOT NULL,
+  content_hash      TEXT NOT NULL DEFAULT ''   -- sha256(file + chunker version + embed model), fix #6
 );
 
 CREATE TABLE chunks (

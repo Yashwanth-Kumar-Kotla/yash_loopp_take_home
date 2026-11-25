@@ -1,10 +1,12 @@
 """Ingest policy markdown → chunks → pgvector.  Usage: python -m core.rag.ingest
 
-Idempotent: a document whose slug and version are unchanged (and already has chunks) is skipped,
-so re-running costs no embedding calls. A changed version replaces that document's chunks.
+Idempotent via a content fingerprint (fix #6): sha256(file text + CHUNKER_VERSION + embed model).
+Unchanged → skipped, no embedding calls. Edited text, new chunking logic or a new embedding model →
+that document's chunks are replaced. The "version" frontmatter is informational only.
 """
 
 import asyncio
+import hashlib
 from pathlib import Path
 
 import asyncpg
@@ -17,15 +19,26 @@ from core.rag.chunker import chunk_markdown, parse_doc
 from core.rag.embeddings import Embedder, OpenAIEmbedder
 
 POLICIES = Path(__file__).resolve().parents[2] / "data" / "policies"
+CHUNKER_VERSION = "2"  # bump when chunker.py output changes (v2: stable heading-path chunk ids)
 
 
-async def ingest(pool: asyncpg.Pool, embedder: Embedder, folder: Path = POLICIES) -> int:
+def fingerprint(raw: str, embed_model: str) -> str:
+    return hashlib.sha256(f"{CHUNKER_VERSION}\0{embed_model}\0{raw}".encode()).hexdigest()
+
+
+async def ingest(
+    pool: asyncpg.Pool,
+    embedder: Embedder,
+    folder: Path = POLICIES,
+    embed_model: str = "text-embedding-3-small",
+) -> int:
     total = 0
     for path in sorted(folder.glob("*.md")):  # noqa: ASYNC240 - offline batch job, 10 small files
         doc = parse_doc(path)
+        digest = fingerprint(path.read_text(), embed_model)
         async with pool.acquire() as conn, conn.transaction():
-            row = await conn.fetchrow("SELECT id, version FROM documents WHERE slug = $1", doc.slug)
-            if row and row["version"] == doc.version:
+            row = await conn.fetchrow("SELECT id, content_hash FROM documents WHERE slug = $1", doc.slug)
+            if row and row["content_hash"] == digest:
                 n = await conn.fetchval("SELECT count(*) FROM chunks WHERE document_id = $1", row["id"])
                 if n:
                     total += n
@@ -33,11 +46,12 @@ async def ingest(pool: asyncpg.Pool, embedder: Embedder, folder: Path = POLICIES
             chunks = chunk_markdown(doc)
             vectors = await embedder.embed([c.embed_text for c in chunks])
             doc_id = await conn.fetchval(
-                """INSERT INTO documents (slug, title, doc_type, applies_to_tiers, version, effective_date)
-                   VALUES ($1, $2, $3, $4, $5, $6::text::date)
+                """INSERT INTO documents (slug, title, doc_type, applies_to_tiers, version, effective_date,
+                                          content_hash)
+                   VALUES ($1, $2, $3, $4, $5, $6::text::date, $7)
                    ON CONFLICT (slug) DO UPDATE SET title = EXCLUDED.title, doc_type = EXCLUDED.doc_type,
                      applies_to_tiers = EXCLUDED.applies_to_tiers, version = EXCLUDED.version,
-                     effective_date = EXCLUDED.effective_date
+                     effective_date = EXCLUDED.effective_date, content_hash = EXCLUDED.content_hash
                    RETURNING id""",
                 doc.slug,
                 doc.title,
@@ -45,6 +59,7 @@ async def ingest(pool: asyncpg.Pool, embedder: Embedder, folder: Path = POLICIES
                 list(doc.applies_to_tiers),
                 doc.version,
                 doc.effective_date,
+                digest,
             )
             await conn.execute("DELETE FROM chunks WHERE document_id = $1", doc_id)
             await conn.executemany(
@@ -72,7 +87,9 @@ async def ingest(pool: asyncpg.Pool, embedder: Embedder, folder: Path = POLICIES
 async def _main() -> None:
     s = get_settings()
     pool = await create_pool(s.database_url)
-    n = await ingest(pool, OpenAIEmbedder(AsyncOpenAI(api_key=s.openai_api_key), s.embed_model))
+    n = await ingest(
+        pool, OpenAIEmbedder(AsyncOpenAI(api_key=s.openai_api_key), s.embed_model), embed_model=s.embed_model
+    )
     await pool.close()
     print(f"ingest: {n} chunks")
 

@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import asyncpg
+import pytest
 
 from core.rag.ingest import ingest
 from core.rag.retriever import Retriever
@@ -74,3 +75,59 @@ async def test_result_shape(pool: asyncpg.Pool) -> None:
     assert 1 <= len(res.chunks) <= 5
     assert res.band in ("answer", "verify", "escalate")
     assert res.chunks[0].rrf >= res.chunks[-1].rrf
+
+
+class CountingEmbedder(HashEmbedder):
+    def __init__(self) -> None:
+        self.texts = 0
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        self.texts += len(texts)
+        return await super().embed(texts)
+
+
+DOC = """---
+title: Test Policy
+slug: test-policy
+doc_type: policy
+applies_to_tiers: [free, pro, enterprise]
+effective_date: 2026-01-01
+version: 1
+---
+
+## Rule
+
+{body}
+"""
+
+
+async def test_ingest_reembeds_when_content_changes_without_version_bump(
+    pool: asyncpg.Pool, tmp_path: Path
+) -> None:
+    """Fix #6: an edited document (same version number) must be re-chunked and re-embedded."""
+    (tmp_path / "test-policy.md").write_text(DOC.format(body="Refunds take 5 days."))
+    emb = CountingEmbedder()
+    await ingest(pool, emb, tmp_path)
+    first = emb.texts
+    await ingest(pool, emb, tmp_path)
+    assert emb.texts == first  # unchanged → no embedding calls
+
+    (tmp_path / "test-policy.md").write_text(DOC.format(body="Refunds take 10 days."))
+    await ingest(pool, emb, tmp_path)
+    assert emb.texts > first
+    content = await pool.fetchval("SELECT content FROM chunks WHERE id = 'test-policy#rule'")
+    assert "10 days" in content
+
+
+async def test_ingest_reembeds_when_chunker_version_changes(
+    pool: asyncpg.Pool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from core.rag import ingest as ingest_mod
+
+    (tmp_path / "test-policy.md").write_text(DOC.format(body="Refunds take 5 days."))
+    emb = CountingEmbedder()
+    await ingest(pool, emb, tmp_path)
+    first = emb.texts
+    monkeypatch.setattr(ingest_mod, "CHUNKER_VERSION", "test-bump")
+    await ingest(pool, emb, tmp_path)
+    assert emb.texts > first

@@ -11,6 +11,11 @@ from core.db.pool import create_pool
 
 HERE = Path(__file__).parent
 
+# Additive, idempotent changes for databases created before a column existed.
+UPGRADES = [
+    "ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT ''",
+]
+
 
 async def migrate(pool: asyncpg.Pool, *, seed: bool = False, reset: bool = False) -> None:
     async with pool.acquire() as conn:
@@ -19,6 +24,8 @@ async def migrate(pool: asyncpg.Pool, *, seed: bool = False, reset: bool = False
         exists = await conn.fetchval("SELECT to_regclass('public.customers') IS NOT NULL")
         if not exists:
             await conn.execute((HERE / "schema.sql").read_text())
+        for stmt in UPGRADES:
+            await conn.execute(stmt)
         if seed:
             has_rows = await conn.fetchval("SELECT EXISTS (SELECT 1 FROM customers)")
             if not has_rows:
