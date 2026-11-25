@@ -109,7 +109,7 @@ class LLMClient:
         first_token_timeout: float,
         model: str | None = None,
         chaos: ChaosFlags | None = None,
-        tool_choice: str = "auto",
+        tool_choice: str | dict[str, Any] = "auto",
     ) -> AsyncIterator[LLMDelta]:
         if chaos is not None:
             if chaos.consume("llm_timeout_next"):
@@ -165,7 +165,7 @@ class LLMClient:
         model: str,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
-        tool_choice: str,
+        tool_choice: str | dict[str, Any],
         first_token_timeout: float,
     ) -> AsyncIterator[LLMDelta]:
         kwargs: dict[str, Any] = dict(

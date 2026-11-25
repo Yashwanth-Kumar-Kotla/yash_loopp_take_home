@@ -234,3 +234,32 @@ async def test_escalation_ticket_deduplicated_per_session_and_reason(pool: async
         "create_escalation_ticket", {"reason_code": "customer_request", "summary": "human"}, ctx
     )
     assert r3.data and r3.data["ticket_id"] != r1.data["ticket_id"]
+
+
+async def test_overview_lists_recent_refunds_and_this_conversations_tickets(pool: asyncpg.Pool) -> None:
+    ctx = await make_ctx(pool, confirmed=True)
+    await verify_priya(ctx)
+    await execute("search_policies", {"query": "refund policy"}, ctx)
+    r = await execute("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}, ctx)
+    assert r.ok and r.data
+    await execute("create_escalation_ticket", {"reason_code": "customer_request", "summary": "human"}, ctx)
+    ov = await execute("get_account_overview", {}, ctx)
+    assert ov.ok and ov.data
+    assert ov.data["recent_refunds"][0]["refund_id"] == r.data["refund_id"]
+    assert ov.data["recent_refunds"][0]["order_id"] == "ORD-1182"
+    assert ov.data["recent_refunds"][0]["amount_cents"] == 7900
+    assert [t["reason_code"] for t in ov.data["tickets_this_conversation"]] == ["customer_request"]
+
+
+async def test_gate_blocks_verifying_a_different_customer() -> None:
+    from core.tools.gate import check
+    from core.tools.schemas import VerifyCustomerArgs
+
+    facts = SessionFacts(verified_customer_id="CUS-002", verified_email="pro.priya@example.com")
+    other = VerifyCustomerArgs(email="pro.expired.omar@example.com", pin="4444")
+    same = VerifyCustomerArgs(email="PRO.Priya@example.com", pin="2222")
+    r = check("verify_customer", other, facts, RULES, preemptive=False, confirmed=False, account=None)
+    assert (r.allowed, r.code) == (False, "identity_locked")
+    assert check(
+        "verify_customer", same, facts, RULES, preemptive=False, confirmed=False, account=None
+    ).allowed

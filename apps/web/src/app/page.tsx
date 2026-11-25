@@ -129,7 +129,9 @@ export default function Console() {
 
   return (
     <div className="paper-bg flex h-screen flex-col">
-      <header className="flex items-center gap-4 border-b border-rule bg-paper/80 px-6 py-3 backdrop-blur">
+      {/* relative z-30: the header (and its dropdowns) must stack above the chat, whose animated messages
+          create their own stacking layers and would otherwise paint over the menus */}
+      <header className="relative z-30 flex items-center gap-4 border-b border-rule bg-paper/80 px-6 py-3 backdrop-blur">
         <div className="flex items-baseline gap-2.5">
           <span className="font-display text-[26px] leading-none tracking-tight text-ink">Nimbus</span>
           <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted">support agent</span>

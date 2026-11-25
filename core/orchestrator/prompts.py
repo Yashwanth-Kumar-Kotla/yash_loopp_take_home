@@ -36,6 +36,23 @@ VERIFY_FOR_PLAN_TEXT = (
 )
 VERIFY_FOR_PLAN_VOICE = "That depends on your plan. What's your account email and support PIN?"
 
+VERIFY_FOR_ACCOUNT_TEXT = (
+    "I can check that, but I need to verify your identity first. Please share your account email and 4-digit "
+    "support PIN."
+)
+VERIFY_FOR_ACCOUNT_VOICE = (
+    "I can check that once I've verified you. What's your account email and support PIN?"
+)
+
+IDENTITY_LOCKED_TEXT = (
+    "This conversation is already verified for another account, so I can't switch to a different customer "
+    "here. To get help with a different account, please start a new conversation (the New button)."
+)
+IDENTITY_LOCKED_VOICE = (
+    "This call is already verified for another account. To help a different customer, please start a new "
+    "conversation."
+)
+
 LOCKED_TEXT = (
     "For your security I can't try verification again in this conversation. I've opened ticket {ticket_id} "
     "so a human agent can verify you and help."
@@ -75,6 +92,10 @@ amounts, limits, dates or procedures. If the results don't cover the question, s
 and order with issue_refund. The first issue_refund call only creates a proposal: ask the customer to \
 confirm. The system executes it when they say yes.
 4. Never claim an action happened unless the tool returned ok. Quote refund IDs and ticket IDs exactly.
+   Questions about this customer's account (orders, refunds, plan, contract, tickets) are answered ONLY from \
+get_account_overview results returned in THIS turn, never from memory, earlier messages or the summary. If \
+a reference like "it" is ambiguous (the order? the contract?), ask which one.
+   One verified customer per conversation: never verify a different account.
 5. If a tool is blocked by policy (error codes like over_cap, outside_window, refund_frequency, \
 contract_inactive), explain the reason in plain words and ask whether they'd like you to escalate to a \
 human. If they accept, call create_escalation_ticket with reason_code policy_block (duplicates are \
@@ -113,7 +134,10 @@ def facts_note(facts: SessionFacts, summary: str) -> str:
     if facts.escalated:
         lines.append(f"- Already escalated to a human (ticket {facts.ticket_id}).")
     if summary:
-        lines.append(f"- Earlier conversation summary: {summary}")
+        lines.append(
+            "- Background summary of earlier conversation (may be OUTDATED; never use it for account facts, "
+            f"call get_account_overview instead): {summary}"
+        )
     return "\n".join(lines)
 
 
@@ -134,6 +158,10 @@ other companies, weather, news, medical/legal/financial advice. Insisting ("just
 - human_request: asks to talk to a human, agent, person or manager.
 - affirm: a yes/confirmation to the assistant's last question.
 - deny: a no/cancel to the assistant's last question.
+
+needs_account: true if answering requires THIS customer's own live account data: their orders, refunds \
+(including "did you refund…", "is it refunded", "what's my refund status"), plan or tier, contract status, \
+account fields, or tickets. false for general policy/how-to questions and for affirm/deny.
 """
 
 G3_PROMPT = """You check a support answer against the retrieved policy excerpts. A claim is supported only \
@@ -142,5 +170,5 @@ customer and restating the customer's own words need no support. Return supporte
 claim is not backed by the excerpts, and list those claims."""
 
 SUMMARY_PROMPT = """Update the running summary of a customer support conversation in at most 120 words. \
-Keep: who the customer is, what they asked, actions taken (refund IDs, ticket IDs), open questions. \
-Never include PINs."""
+Describe what the customer asked and what was discussed, in the past tense. Do not describe anything as \
+pending or awaiting confirmation (it may have changed since). Never include PINs."""

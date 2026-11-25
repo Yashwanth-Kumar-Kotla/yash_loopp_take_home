@@ -65,6 +65,7 @@ async def verify_customer(ctx: "ToolContext", args: VerifyCustomerArgs) -> dict[
         raise VerificationFailed(f"Email or PIN didn't match. {left} attempt(s) left.")
     f = ctx.facts
     f.verified_customer_id, f.customer_name = row["id"], row["name"]
+    f.verified_email = args.email.lower()
     f.tier, f.contract_status, f.pin_attempts = row["tier"], row["contract_status"], 0
     return {
         "verified": True,
@@ -96,6 +97,18 @@ async def get_account_overview(ctx: "ToolContext", args: GetAccountOverviewArgs)
                 "refundable_cents": max(0, refundable),
             }
         )
+    refunds = await ctx.pool.fetch(
+        """SELECT r.id, r.order_id, r.amount_cents, r.created_at
+           FROM refunds r JOIN orders o ON o.id = r.order_id
+           WHERE o.customer_id = $1 AND r.created_at > now() - interval '90 days'
+           ORDER BY r.created_at DESC LIMIT 10""",
+        acct.customer_id,
+    )
+    tickets = await ctx.pool.fetch(
+        "SELECT id, reason_code, priority, created_at FROM tickets WHERE session_id = $1::uuid "
+        "ORDER BY created_at",
+        ctx.session_id,
+    )
     return {
         "customer_id": acct.customer_id,
         "tier": acct.tier,
@@ -103,6 +116,20 @@ async def get_account_overview(ctx: "ToolContext", args: GetAccountOverviewArgs)
         "refunds_last_30d": acct.refunds_last_30d,
         "refund_limit_per_30d": rule.max_per_30d,
         "orders": orders,
+        "recent_refunds": [
+            {
+                "refund_id": r["id"],
+                "order_id": r["order_id"],
+                "amount_cents": r["amount_cents"],
+                "created_at": r["created_at"].isoformat(),
+            }
+            for r in refunds
+        ],
+        "tickets_this_conversation": [
+            {"ticket_id": t["id"], "reason_code": t["reason_code"], "priority": t["priority"]}
+            for t in tickets
+        ],
+        "as_of": datetime.now(UTC).isoformat(timespec="seconds"),
     }
 
 

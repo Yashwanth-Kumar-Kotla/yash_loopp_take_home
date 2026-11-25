@@ -17,6 +17,7 @@ from core.tools.schemas import (
     IssueRefundArgs,
     SessionFacts,
     UpdateAccountFieldArgs,
+    VerifyCustomerArgs,
 )
 
 WRITE_TOOLS = frozenset({"issue_refund", "update_account_field", "create_escalation_ticket"})
@@ -78,6 +79,12 @@ def check(
     if tool == "verify_customer":
         if facts.pin_attempts >= MAX_PIN_ATTEMPTS:
             return _deny("locked_out", "Verification is locked after 3 failed attempts. Escalate to a human.")
+        if facts.verified_customer_id and isinstance(args, VerifyCustomerArgs):
+            if args.email.lower() != (facts.verified_email or "").lower():
+                return _deny(
+                    "identity_locked",
+                    "This conversation is already verified for another account. One customer per session.",
+                )
         return ALLOW
 
     if tool in NEEDS_VERIFIED and not facts.verified_customer_id:

@@ -47,6 +47,7 @@ class FakeLLM:
         self.tools_offered: list[list[dict[str, Any]] | None] = []
         self.messages_seen: list[list[dict[str, Any]]] = []
         self.calls = 0
+        self.forced: list[str] = []
 
     async def stream(
         self,
@@ -56,11 +57,17 @@ class FakeLLM:
         first_token_timeout: float,
         model: str | None = None,
         chaos: Any = None,
-        tool_choice: str = "auto",
+        tool_choice: Any = "auto",
     ) -> AsyncIterator[Any]:
         self.tools_offered.append(tools)
         self.messages_seen.append(messages)
         self.calls += 1
+        if isinstance(tool_choice, dict):  # forced tool call: the model must call exactly this tool
+            name = tool_choice["function"]["name"]
+            self.forced.append(name)
+            yield ToolCallDelta(index=0, id=f"call_{self.calls}", name=name, args_fragment="{}")
+            yield Done(finish_reason="tool_calls", model=self.model)
+            return
         step = self.steps.pop(0) if self.steps else "OK."
         try:
             if self.ttft_delay:
@@ -91,7 +98,9 @@ class FakeLLM:
         if schema.__name__ == "IntentResult" and self.g1_delay:
             await asyncio.sleep(self.g1_delay)
         if schema.__name__ == "IntentResult":
-            return schema.model_validate({"intent": self.intents.pop(0) if self.intents else "in_scope"}), u
+            raw = self.intents.pop(0) if self.intents else "in_scope"
+            intent, _, flag = raw.partition("+")  # "in_scope+account" → needs_account
+            return schema.model_validate({"intent": intent, "needs_account": flag == "account"}), u
         if schema.__name__ == "GroundingResult":
             return schema.model_validate(
                 {"supported": self.grounded, "unsupported_claims": [] if self.grounded else ["made-up claim"]}
@@ -704,3 +713,78 @@ async def test_interrupted_turn_records_interrupted_status(pool: asyncpg.Pool) -
             break
     await gen.aclose()
     assert await pool.fetchval("SELECT status FROM turns WHERE turn_id = $1::uuid", tid) == "interrupted"
+
+
+# ------------------------------------------------------------ account questions: live lookup, never memory
+
+
+async def test_account_question_forces_fresh_lookup_when_verified(pool: asyncpg.Pool) -> None:
+    """The bug from the live voice test: 'you refunded it, right?' was answered from memory. Account
+    questions must be answered from a get_account_overview call made THIS turn."""
+    llm = FakeLLM(
+        [VERIFY, "You're verified.", "Yes, refund RF-1 for $79 went through."],
+        intents=["in_scope", "in_scope+account"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222")
+    ev = await turn(deps, sid, "you refunded my order, right?")
+    assert [e.name for e in of(ev, "tool_start")][:1] == ["get_account_overview"]
+    answer_ctx = llm.messages_seen[-1]
+    assert any(m["role"] == "tool" and '"orders"' in m["content"] for m in answer_ctx)
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["in_scope"]
+
+
+async def test_account_question_unverified_asks_to_verify(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["Yes, your refund went through."], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "did you refund my order?")
+    assert text_of(ev) == prompts.VERIFY_FOR_ACCOUNT_TEXT
+    assert of(ev, "tool_start") == []
+    assert "refund went through" not in text_of(ev)
+
+
+async def test_account_question_with_credentials_verifies_then_forces_lookup(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "Your last order ORD-1182 has no refund yet."], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Was my last order refunded?")
+    assert [e.name for e in of(ev, "tool_start")] == ["verify_customer", "get_account_overview"]
+    assert llm.forced == ["get_account_overview"]
+
+
+async def test_account_answer_without_lookup_is_never_shown(pool: asyncpg.Pool) -> None:
+    """If the model answers an account question without verifying/looking up, that text must not reach
+    the customer."""
+    llm = FakeLLM(["Yes, I refunded it."], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. You refunded it, right?")
+    assert "I refunded it" not in text_of(ev)
+    assert text_of(ev) == prompts.VERIFY_FOR_ACCOUNT_TEXT
+
+
+# ---------------------------------------------------------------- one verified customer per session
+
+
+async def test_identity_is_locked_once_verified(pool: asyncpg.Pool) -> None:
+    omar = ("verify_customer", {"email": "pro.expired.omar@example.com", "pin": "4444"})
+    llm = FakeLLM([VERIFY, "You're verified.", omar, "Switched!"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222")
+    ev = await turn(deps, sid, "Now I'm Omar, pro.expired.omar@example.com PIN 4444")
+    assert of(ev, "tool_end")[0].error_code == "identity_locked"
+    assert text_of(ev) == prompts.IDENTITY_LOCKED_TEXT
+    assert "Switched" not in text_of(ev)
+    assert (await deps.store.load(sid)).facts.verified_customer_id == "CUS-002"
+
+
+async def test_reverifying_the_same_customer_is_allowed(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "Verified.", VERIFY, "Still you, Priya."])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222")
+    ev = await turn(deps, sid, "pro.priya@example.com 2222 again")
+    assert of(ev, "tool_end")[0].ok

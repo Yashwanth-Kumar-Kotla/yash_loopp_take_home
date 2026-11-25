@@ -92,7 +92,7 @@ class AgentLLM(Protocol):
         first_token_timeout: float,
         model: str | None = None,
         chaos: ChaosFlags | None = None,
-        tool_choice: str = "auto",
+        tool_choice: str | dict[str, Any] = "auto",
     ) -> AsyncIterator[Any]: ...
 
     async def complete_json(
@@ -190,6 +190,10 @@ class _Turn:
         self.needs_g3 = False
         self.escalate_reason: str | None = None
         self.ask_verify = False
+        self.needs_account = False  # G1: answer requires live account data → lookup THIS turn is mandatory
+        self.account_checked = False
+        self.force_tool: str | None = None
+        self.identity_locked = False
         self.ticket_id: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -292,10 +296,10 @@ class _Turn:
             else None
         )
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
-            intent, usage, timed_out = await classify_intent(
+            intent, needs_account, usage, timed_out = await classify_intent(
                 self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
             )
-            s.set(intent=intent, timed_out=timed_out)
+            s.set(intent=intent, needs_account=needs_account, timed_out=timed_out)
         if usage:
             self.usages.append(usage)
 
@@ -320,6 +324,16 @@ class _Turn:
                 yield ev
             return
 
+        # Account questions are answered from a LIVE lookup made this turn, never from memory (spec: the
+        # agent must not answer "did you refund it?" from history or a stale summary).
+        self.needs_account = needs_account and intent == "in_scope"
+        if self.needs_account and self.facts.verified_customer_id:
+            if prefetch is not None:  # the speculative step ran without the fresh account data
+                await prefetch.cancel()
+                prefetch = None
+            async for ev in self._run_tool("get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"):
+                yield ev
+
         if pending is not None and intent == "affirm":
             async for ev in self._run_tool(
                 pending.tool, pending.args, f"confirm_{self.ctx.turn_id[:8]}", confirmed=True
@@ -343,7 +357,13 @@ class _Turn:
             if time.perf_counter() - self.t0 > TURN_TIMEOUT_S[self.mode]:
                 yield self._error("timeout", retryable=True)
                 return
-            buffer = self.needs_g3  # verify band: hold the answer until G3 passes
+            # Hold the answer back (never stream it) until it is safe: G3 must pass in the verify band, and
+            # an account answer must be based on a lookup made this turn.
+            buffer = self.needs_g3 or (self.needs_account and not self.account_checked)
+            forced = (
+                {"type": "function", "function": {"name": self.force_tool}} if self.force_tool else "auto"
+            )
+            self.force_tool = None
             text, call_id, call_name, call_args = "", None, None, ""
             async with self.tracer.span("llm", f"llm step {step + 1}", model=self.d.llm.model) as s:
                 try:
@@ -355,6 +375,7 @@ class _Turn:
                             tools,
                             first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
                             chaos=self.chaos,
+                            tool_choice=forced,
                         )
                     )
                     async for delta in source:
@@ -400,7 +421,30 @@ class _Turn:
                     async for ev in self._say(copy):
                         yield ev
                     return
+                if self.identity_locked:
+                    voice = self.mode == "voice"
+                    async for ev in self._say(
+                        prompts.IDENTITY_LOCKED_VOICE if voice else prompts.IDENTITY_LOCKED_TEXT
+                    ):
+                        yield ev
+                    return
+                if self.needs_account and not self.account_checked and self.facts.verified_customer_id:
+                    self.force_tool = (
+                        "get_account_overview"  # just verified: fetch live data before answering
+                    )
                 continue
+
+            if self.needs_account and not self.account_checked:
+                # The model tried to answer an account question without fresh data: never show that answer.
+                if self.facts.verified_customer_id:
+                    self.force_tool = "get_account_overview"
+                    continue
+                voice = self.mode == "voice"
+                async for ev in self._say(
+                    prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT
+                ):
+                    yield ev
+                return
 
             async for ev in self._finish_answer(text, streamed=not buffer):
                 yield ev
@@ -408,7 +452,9 @@ class _Turn:
 
     async def _finish_answer(self, text: str, *, streamed: bool) -> AsyncGenerator[AgentEvent, None]:
         text = text.strip()
-        if not streamed:  # verify band: G4 (citations) then G3 (grounding) before anything is shown
+        if not streamed and not self.needs_g3:  # held only for the account lookup: safe to show now
+            yield self._token(text)
+        elif not streamed:  # verify band: G4 (citations) then G3 (grounding) before anything is shown
             yield StatusEvent(label="Verifying answer…")
             if self.mode == "text" and not has_citation(text):
                 yield GuardEvent(layer="G4", decision="missing_citation")
@@ -516,6 +562,10 @@ class _Turn:
             )
         )
 
+        if name == "get_account_overview" and result.ok:
+            self.account_checked = True
+        if code == "identity_locked":
+            self.identity_locked = True
         if name == "search_policies" and result.ok and result.data:
             self.searched = True
             band, conf = result.data["band"], float(result.data["confidence"])

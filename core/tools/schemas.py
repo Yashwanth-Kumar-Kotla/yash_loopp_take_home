@@ -73,6 +73,7 @@ class PendingAction(BaseModel):
 
 class SessionFacts(BaseModel):
     verified_customer_id: str | None = None
+    verified_email: str | None = None  # one verified customer per session (identity lock)
     customer_name: str | None = None
     tier: Tier | None = None
     contract_status: str | None = None

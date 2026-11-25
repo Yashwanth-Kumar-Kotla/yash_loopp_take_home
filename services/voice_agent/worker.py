@@ -115,7 +115,9 @@ def build_session(proc: JobProcess) -> AgentSession[Any]:
     s = get_settings()
     return AgentSession(
         vad=proc.userdata["vad"],
-        stt=deepgram.STT(model="nova-3", language="en-US"),  # API keys are read from the environment
+        # smart_format: spoken emails/numbers arrive formatted ("two two two two" → 2222, "pro dot priya at
+        # example dot com" → pro.priya@example.com), which makes voice verification reliable. Keys from env.
+        stt=deepgram.STT(model="nova-3", language="en-US", smart_format=True),
         # Placeholder: LiveKit only runs the reply pipeline when an LLM object is present. It is never
         # called; SupportAgent.llm_node replaces it with our orchestrator.
         llm=lk_openai.LLM(model=s.llm_model),

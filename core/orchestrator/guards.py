@@ -17,6 +17,7 @@ _CITE = re.compile(r"\[c(\d+)\]")
 
 class IntentResult(BaseModel):
     intent: Intent
+    needs_account: bool  # answering requires THIS customer's live account data (orders, refunds, plan…)
 
 
 class GroundingResult(BaseModel):
@@ -36,10 +37,10 @@ class JsonLLM(Protocol):
 
 async def classify_intent(
     llm: JsonLLM, model: str, user_text: str, last_assistant: str | None, awaiting_confirmation: bool
-) -> tuple[Intent, Usage | None, bool]:
-    """Returns (intent, usage, timed_out). On timeout or error we fail OPEN to in_scope: the downstream
-    guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier must not block
-    a real customer."""
+) -> tuple[Intent, bool, Usage | None, bool]:
+    """Returns (intent, needs_account, usage, timed_out). On timeout or error we fail OPEN to in_scope: the
+    downstream guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier
+    must not block a real customer."""
     context = f"Assistant's last message: {last_assistant!r}\n" if last_assistant else ""
     if awaiting_confirmation:
         context += "The assistant is waiting for the customer to confirm a proposed action.\n"
@@ -49,9 +50,9 @@ async def classify_intent(
     ]
     try:
         result, usage = await llm.complete_json(msgs, IntentResult, timeout_s=G1_TIMEOUT_S, model=model)
-        return result.intent, usage, False
+        return result.intent, result.needs_account, usage, False
     except Exception:  # noqa: BLE001 - fail open by design, see docstring
-        return "in_scope", None, True
+        return "in_scope", False, None, True
 
 
 async def check_grounding(
