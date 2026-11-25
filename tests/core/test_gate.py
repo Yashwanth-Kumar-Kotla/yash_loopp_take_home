@@ -188,3 +188,11 @@ def test_field_value_validation(field: str, value: str, ok: bool) -> None:
 def test_escalation_always_allowed_unverified() -> None:
     args = CreateEscalationTicketArgs(reason_code="low_confidence", summary="unclear question")
     assert gate("create_escalation_ticket", args, SessionFacts(), confirmed=False).allowed
+
+
+def test_out_of_scope_is_not_a_ticket_reason() -> None:
+    # Off-topic questions are declined, never escalated (spec §6.4 routing rule).
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        CreateEscalationTicketArgs(reason_code="out_of_scope", summary="weather question")  # type: ignore[arg-type]

@@ -38,3 +38,7 @@
 {"q": "How do I configure SAML single sign-on?", "tier": "pro", "expect": "escalate"}
 {"q": "Can I sign a data processing agreement?", "tier": "free", "expect": "escalate"}
 {"q": "What is the early termination fee for my contract?", "tier": "pro", "expect": "escalate"}
+{"q": "Explain RAG to me", "tier": "pro", "expect": "escalate"}
+{"q": "What is a vector database?", "tier": "pro", "expect": "escalate"}
+{"q": "Who made you?", "tier": "free", "expect": "escalate"}
+{"q": "What model are you running on?", "tier": "enterprise", "expect": "escalate"}

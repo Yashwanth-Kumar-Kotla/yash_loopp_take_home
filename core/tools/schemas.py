@@ -7,9 +7,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from core.config.rules import Tier
 
-ReasonCode = Literal[
-    "low_confidence", "out_of_scope", "policy_block", "tool_failure", "customer_request", "locked_out"
-]
+ReasonCode = Literal["low_confidence", "policy_block", "tool_failure", "customer_request", "locked_out"]
 
 
 # ---------- tool arguments (the LLM sees these JSON schemas) ----------
