@@ -133,6 +133,9 @@ def build_session(proc: JobProcess) -> AgentSession[Any]:
                 "enabled": True,
                 "mode": "vad",  # self-contained barge-in detection (no extra hosted service)
                 "min_duration": 0.5,  # ignore coughs / short noises
+                # ...and require 2+ transcribed words: in the live test the agent's own voice (laptop
+                # speakers → mic) and background noise cut replies off. Real barge-ins say something.
+                "min_words": 2,
                 "resume_false_interruption": True,  # resume if the "interruption" was just noise
                 "false_interruption_timeout": 1.0,
             },

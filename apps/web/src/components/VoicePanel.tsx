@@ -7,6 +7,8 @@ import {
   BarVisualizer,
   LiveKitRoom,
   RoomAudioRenderer,
+  StartAudio,
+  useAudioPlayback,
   useDataChannel,
   useConnectionState,
   useLocalParticipant,
@@ -14,7 +16,7 @@ import {
   useTranscriptions,
   useVoiceAssistant,
 } from "@livekit/components-react";
-import { ConnectionState, type LocalAudioTrack } from "livekit-client";
+import { ConnectionState, type LocalAudioTrack, type RemoteAudioTrack } from "livekit-client";
 import { useEffect, useMemo, useRef } from "react";
 import { parseVoiceEnvelope, type VoiceEvent } from "@/lib/events";
 
@@ -94,6 +96,10 @@ function CallBar({
     });
   }, [connection, localParticipant, onFail]);
   const micVolume = useTrackVolume(microphoneTrack?.track as LocalAudioTrack | undefined);
+  // Playback health: the live test had replies that were synthesized and sent but never heard. Show whether
+  // agent audio is actually arriving, and offer a one-click unblock when the browser has paused playback.
+  const agentVolume = useTrackVolume(audioTrack?.publication?.track as RemoteAudioTrack | undefined);
+  const { canPlayAudio } = useAudioPlayback();
   const transcriptions = useTranscriptions();
 
   useDataChannel("agent-events", (msg) => {
@@ -135,6 +141,20 @@ function CallBar({
       </div>
 
       <div className="flex shrink-0 items-center gap-2.5">
+        {!canPlayAudio ? (
+          <StartAudio
+            label="🔈 Click to enable audio"
+            className="rounded-md bg-signal px-3 py-1.5 font-mono text-[11.5px] text-paper"
+          />
+        ) : (
+          <span
+            className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-wider text-paper/60"
+            title="Agent audio arriving in this browser"
+          >
+            <span className={`h-1.5 w-1.5 rounded-full ${agentVolume > 0.02 ? "bg-signal" : "bg-paper/25"}`} />
+            audio
+          </span>
+        )}
         <div className="flex h-8 items-end gap-[3px]" aria-label="Your microphone level" title="Your microphone level">
           {[0.08, 0.2, 0.35, 0.5, 0.7].map((t) => (
             <span
