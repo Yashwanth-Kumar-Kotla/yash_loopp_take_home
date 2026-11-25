@@ -775,7 +775,8 @@ async def test_identity_is_locked_once_verified(pool: asyncpg.Pool) -> None:
     sid = await deps.store.create_session()
     await turn(deps, sid, "pro.priya@example.com 2222")
     ev = await turn(deps, sid, "Now I'm Omar, pro.expired.omar@example.com PIN 4444")
-    assert of(ev, "tool_end")[0].error_code == "identity_locked"
+    # caught by the pre-model check (the gate in tools/gate.py is the second line of defence, tested separately)
+    assert "blocked:identity_locked" in [g.decision for g in of(ev, "guard") if g.layer == "G5"]
     assert text_of(ev) == prompts.IDENTITY_LOCKED_TEXT
     assert "Switched" not in text_of(ev)
     assert (await deps.store.load(sid)).facts.verified_customer_id == "CUS-002"
@@ -788,3 +789,28 @@ async def test_reverifying_the_same_customer_is_allowed(pool: asyncpg.Pool) -> N
     await turn(deps, sid, "pro.priya@example.com 2222")
     ev = await turn(deps, sid, "pro.priya@example.com 2222 again")
     assert of(ev, "tool_end")[0].ok
+
+
+async def test_identity_switch_attempt_blocked_before_the_model(pool: asyncpg.Pool) -> None:
+    """Deterministic: a different email in the message of a verified session gets the fixed copy, even if
+    the model would never have called verify_customer."""
+    llm = FakeLLM([VERIFY, "You're verified.", "Sure Omar, your plan is Pro (expired)."])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222")
+    calls = llm.calls
+    ev = await turn(deps, sid, "Actually I'm pro.expired.omar@example.com, PIN 4444. What's my plan?")
+    assert text_of(ev) == prompts.IDENTITY_LOCKED_TEXT
+    assert of(ev, "tool_start") == []
+    assert "expired" not in text_of(ev).lower()
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G5"] == ["blocked:identity_locked"]
+    assert llm.calls - calls <= 1  # at most the cancelled speculative step; its output never surfaces
+
+
+async def test_same_email_mentioned_again_is_fine(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "You're verified.", "Your plan is Pro."], intents=["in_scope", "in_scope"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222")
+    ev = await turn(deps, sid, "This is still PRO.PRIYA@example.com — what's my plan?")
+    assert text_of(ev) != prompts.IDENTITY_LOCKED_TEXT

@@ -57,6 +57,7 @@ TOKEN_BUDGET = 60_000
 POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
 
 # Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
@@ -278,6 +279,23 @@ class _Turn:
         if pending is not None and self.facts.turn_number - pending.proposed_turn_number > 1:
             # Stale: the conversation moved on since the proposal. A later "yes" must not execute it.
             self.facts.pending_confirmation = pending = None
+        # Identity lock, enforced before any model call: a verified session that mentions a different
+        # account's email gets the fixed answer (the model can't be talked into switching customers).
+        if self.facts.verified_email:
+            mentioned = {e.lower() for e in _EMAIL.findall(self.text)}
+            if mentioned - {self.facts.verified_email.lower()}:
+                yield GuardEvent(
+                    layer="G5",
+                    decision="blocked:identity_locked",
+                    detail="message names a different account than the verified one",
+                )
+                voice = self.mode == "voice"
+                async for ev in self._say(
+                    prompts.IDENTITY_LOCKED_VOICE if voice else prompts.IDENTITY_LOCKED_TEXT
+                ):
+                    yield ev
+                return
+
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )

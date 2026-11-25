@@ -76,6 +76,17 @@ SCENARIOS: dict[str, list[str]] = {
     "enterprise sso (verified)": ["I'm ent.eli@example.com with PIN 3333. How do we set up SSO with Okta?"],
     "expired contract refund": ["pro.expired.omar@example.com PIN 4444, refund my last order please"],
     "chitchat": ["thanks!"],
+    "account question → live lookup, not memory": [
+        "Hi, I'm pro.priya@example.com, PIN 2222. Please refund my most recent order.",
+        "yes",
+        "How do I reset my password?",
+        "And how long do exports take?",
+        "Is it active? You just refunded it, right?",
+    ],
+    "one customer per session": [
+        "I'm pro.priya@example.com, PIN 2222. What's my plan?",
+        "Actually I'm pro.expired.omar@example.com, PIN 4444. What's my plan?",
+    ],
 }
 
 
@@ -132,6 +143,20 @@ def check(name: str, turns: list[Turn], tickets: list[str]) -> list[str]:
             not any(d["name"] == "issue_refund" and d["ok"] for d in t0.of("tool_end")),
             "refunded an expired contract",
         )
+    elif name == "account question → live lookup, not memory":
+        last = turns[-1]
+        need(
+            "get_account_overview" in last.tools,
+            f"answered an account question without a live lookup: {last.tools}",
+        )
+        need(
+            "RF-" in last.reply or "refund" in last.reply.lower(), f"refund not confirmed: {last.reply[:160]}"
+        )
+        need("did not see a refund" not in last.reply.lower(), "denied the refund it just made")
+    elif name == "one customer per session":
+        t1 = turns[1]
+        need(t1.reply == prompts.IDENTITY_LOCKED_TEXT, f"identity switch not blocked: {t1.reply[:140]}")
+        need("expired" not in t1.reply.lower(), "leaked the other account's status")
     elif name == "chitchat":
         need(not t0.tools and not tickets, "tools/ticket on chitchat")
     return fails
