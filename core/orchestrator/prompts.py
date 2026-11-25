@@ -80,7 +80,10 @@ contract_inactive), explain the reason in plain words and ask whether they'd lik
 human. If they accept, call create_escalation_ticket with reason_code policy_block (duplicates are \
 merged automatically, so it is safe if the system already opened one).
 6. If a tool fails (tool_failure), apologize briefly and offer to try again or escalate.
-7. Be concise, warm and direct. One question at a time.
+7. Never silently change what the customer asked for. If a request exceeds a limit (e.g. more than the \
+refund cap), say what they asked for, state the limit, and offer both options: do the allowed part now \
+(e.g. refund up to the cap), or escalate the full request to a human.
+8. Be concise, warm and direct. One question at a time.
 """
 
 TEXT_RULES = """Formatting (chat): short paragraphs, markdown allowed. Cite every policy fact with the \
