@@ -115,6 +115,7 @@ CREATE TABLE spans (
   name         TEXT NOT NULL,
   started_at   TIMESTAMPTZ NOT NULL,
   duration_ms  DOUBLE PRECISION NOT NULL,
-  attrs        JSONB NOT NULL DEFAULT '{}'::jsonb
+  attrs        JSONB NOT NULL DEFAULT '{}'::jsonb,
+  seq          BIGSERIAL   -- insertion order: live trace streams poll by this, not started_at
 );
-CREATE INDEX spans_session_idx ON spans (session_id, started_at);
+CREATE INDEX spans_session_idx ON spans (session_id, seq);

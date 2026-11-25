@@ -14,6 +14,8 @@ HERE = Path(__file__).parent
 # Additive, idempotent changes for databases created before a column existed.
 UPGRADES = [
     "ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE spans ADD COLUMN IF NOT EXISTS seq BIGSERIAL",
+    "CREATE INDEX IF NOT EXISTS spans_session_seq_idx ON spans (session_id, seq)",
 ]
 
 

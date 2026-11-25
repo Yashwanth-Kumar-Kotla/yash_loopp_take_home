@@ -60,7 +60,7 @@ NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args
 
 # Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
 # tasks, so an unreferenced task can be garbage-collected mid-flight.
-_BACKGROUND: set[asyncio.Task[None]] = set()
+_BACKGROUND: set[asyncio.Task[Any]] = set()
 
 
 def _spawn(coro: Any) -> None:
@@ -69,7 +69,7 @@ def _spawn(coro: Any) -> None:
     task.add_done_callback(_BACKGROUND.discard)
 
 
-def background_tasks() -> set[asyncio.Task[None]]:
+def background_tasks() -> set[asyncio.Task[Any]]:
     return set(_BACKGROUND)
 
 
@@ -366,10 +366,17 @@ class _Turn:
         self, name: str, args: dict[str, Any], call_id: str, *, confirmed: bool = False, preamble: str = ""
     ) -> AsyncIterator[AgentEvent]:
         spec = REGISTRY.get(name)
-        yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
         async with self.tracer.span("tool", name, args=args, confirmed=confirmed) as s:
-            task = asyncio.ensure_future(execute(name, args, self._tool_ctx(confirmed)))
-            # A write must finish even if the client disconnects mid-turn (no half-done refunds).
+            # Start the tool BEFORE announcing it. A write is tracked as background work and awaited through
+            # a shield, so it completes even if the client disconnects while it runs (or right after the
+            # "Processing refund…" chip was sent). No half-done refunds, and no confirmed action dropped.
+            task: asyncio.Task[ToolResult] = asyncio.ensure_future(
+                execute(name, args, self._tool_ctx(confirmed))
+            )
+            if spec and spec.writes:
+                _BACKGROUND.add(task)
+                task.add_done_callback(_BACKGROUND.discard)
+            yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
             result: ToolResult = await (asyncio.shield(task) if spec and spec.writes else task)
             s.set(
                 ok=result.ok, attempts=result.attempts, error_code=result.error.code if result.error else None

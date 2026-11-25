@@ -2,11 +2,12 @@ import json
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from livekit import api
 from pydantic import BaseModel
 
-from core.config.settings import get_settings
+from core.orchestrator.run import Deps
+from services.api import deps as d
 
 AGENT_NAME = "support-agent"
 VOICE_TOKEN_TTL = timedelta(seconds=300)  # spec: max 5 voice minutes per token
@@ -29,11 +30,15 @@ def room_name(session_id: uuid.UUID | str) -> str:
 
 
 @router.post("/token")
-async def voice_token(req: VoiceTokenRequest) -> VoiceTokenResponse:
-    s = get_settings()
+async def voice_token(
+    req: VoiceTokenRequest, request: Request, deps: Deps = Depends(d.deps)
+) -> VoiceTokenResponse:
+    s = d.settings(request)
     if not (s.livekit_url and s.livekit_api_key and s.livekit_api_secret):
         raise HTTPException(status_code=503, detail="voice_not_configured")
     sid = str(req.session_id)
+    await d.require_session(deps, sid)
+    d.enforce(d.limits(request).voice_session, sid)  # 3 tokens / 10 min; each token lives 5 min
     room = room_name(sid)
     token = (
         api.AccessToken(s.livekit_api_key, s.livekit_api_secret)
