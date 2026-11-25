@@ -1,0 +1,95 @@
+"""G1 (scope/intent), G3 (grounding) and G4 (citations): the model-based and text guards.
+G2 lives in core.rag.confidence, G5 in core.tools.gate."""
+
+import re
+from typing import Any, Literal, Protocol
+
+from pydantic import BaseModel
+
+from core.orchestrator import prompts
+from core.pricing import Usage
+
+Intent = Literal["in_scope", "out_of_scope", "chitchat", "abusive", "human_request", "affirm", "deny"]
+G1_TIMEOUT_S = 1.5
+G3_TIMEOUT_S = 3.0
+_CITE = re.compile(r"\[c(\d+)\]")
+
+
+class IntentResult(BaseModel):
+    intent: Intent
+
+
+class GroundingResult(BaseModel):
+    supported: bool
+    unsupported_claims: list[str]
+
+
+class Summary(BaseModel):
+    summary: str
+
+
+class JsonLLM(Protocol):
+    async def complete_json(
+        self, messages: list[dict[str, Any]], schema: type[Any], *, timeout_s: float, model: str | None = None
+    ) -> tuple[Any, Usage]: ...
+
+
+async def classify_intent(
+    llm: JsonLLM, model: str, user_text: str, last_assistant: str | None, awaiting_confirmation: bool
+) -> tuple[Intent, Usage | None, bool]:
+    """Returns (intent, usage, timed_out). On timeout or error we fail OPEN to in_scope: the downstream
+    guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier must not block
+    a real customer."""
+    context = f"Assistant's last message: {last_assistant!r}\n" if last_assistant else ""
+    if awaiting_confirmation:
+        context += "The assistant is waiting for the customer to confirm a proposed action.\n"
+    msgs = [
+        {"role": "system", "content": prompts.G1_PROMPT},
+        {"role": "user", "content": f"{context}Customer's latest message: {user_text!r}"},
+    ]
+    try:
+        result, usage = await llm.complete_json(msgs, IntentResult, timeout_s=G1_TIMEOUT_S, model=model)
+        return result.intent, usage, False
+    except Exception:  # noqa: BLE001 - fail open by design, see docstring
+        return "in_scope", None, True
+
+
+async def check_grounding(
+    llm: JsonLLM, model: str, answer: str, chunks: list[dict[str, Any]]
+) -> tuple[GroundingResult, Usage | None]:
+    """Fail CLOSED: if the verifier errors or times out, the answer counts as unsupported (→ escalate)."""
+    excerpts = "\n\n".join(f"[{c['cite']}] {c['heading']}\n{c['content']}" for c in chunks)
+    msgs = [
+        {"role": "system", "content": prompts.G3_PROMPT},
+        {"role": "user", "content": f"Excerpts:\n{excerpts}\n\nAnswer to check:\n{answer}"},
+    ]
+    try:
+        result, usage = await llm.complete_json(msgs, GroundingResult, timeout_s=G3_TIMEOUT_S, model=model)
+        return result, usage
+    except Exception as e:  # noqa: BLE001
+        return GroundingResult(supported=False, unsupported_claims=[f"verifier unavailable: {e}"]), None
+
+
+def cited_chunk_ids(text: str, cite_map: dict[str, str]) -> list[str]:
+    ids = [cite_map[f"c{n}"] for n in _CITE.findall(text) if f"c{n}" in cite_map]
+    return list(dict.fromkeys(ids))
+
+
+def has_citation(text: str) -> bool:
+    return bool(_CITE.search(text))
+
+
+class LLMSummarizer:
+    def __init__(self, llm: JsonLLM, model: str) -> None:
+        self.llm, self.model = llm, model
+
+    async def summarize(self, previous: str, transcript: str) -> str:
+        msgs = [
+            {"role": "system", "content": prompts.SUMMARY_PROMPT},
+            {
+                "role": "user",
+                "content": f"Previous summary: {previous or '(none)'}\n\nNew messages:\n{transcript}",
+            },
+        ]
+        result, _ = await self.llm.complete_json(msgs, Summary, timeout_s=5.0, model=self.model)
+        return str(result.summary)

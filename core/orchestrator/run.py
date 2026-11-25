@@ -1,0 +1,486 @@
+"""run_turn: one customer turn → a stream of AgentEvents (spec §7). Shared by chat and voice.
+
+G1 intent (fast classifier, BEFORE any retrieval or tool)
+  ├─ out_of_scope / abusive → fixed decline copy. No tools, no retrieval, no ticket.
+  ├─ human_request          → escalation ticket (customer_request)
+  ├─ affirm + pending action → execute it (confirmed=True)
+  └─ in_scope / chitchat    → bounded tool loop (≤6 steps; chitchat gets no tools)
+        every tool call → registry.execute (G5 gate inside)
+        search_policies → G2 band: escalate → ticket (low_confidence) │ verify → G3 before answering
+        policy block    → model explains; the system stores an escalation OFFER (ticket only if accepted)
+        3 failed PINs   → ticket (locked_out)
+  final answer → G4 citations (chat) → stream tokens → persist → turn_end (usage, cost, latency)
+"""
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+import asyncpg
+
+from core.chaos import ChaosFlags
+from core.config.rules import PolicyRules
+from core.llm.client import Done, LLMUnavailable, TextDelta, ToolCallDelta, UsageDelta
+from core.memory.store import WINDOW, MemoryStore, StoredMessage, Summarizer
+from core.orchestrator import prompts
+from core.orchestrator.events import (
+    AgentEvent,
+    CitationEvent,
+    ErrorEvent,
+    EscalatedEvent,
+    GuardEvent,
+    SpanEvent,
+    StatusEvent,
+    TokenEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TurnEndEvent,
+)
+from core.orchestrator.guards import check_grounding, cited_chunk_ids, classify_intent, has_citation
+from core.pricing import Pricing, Usage, cost_usd
+from core.rag.retriever import Retriever
+from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
+from core.tools.schemas import PendingAction, SessionFacts, ToolResult
+from core.tracing.redact import redact
+from core.tracing.tracer import Span, SpanSink, Tracer, queue_sink
+
+Mode = Literal["text", "voice"]
+MAX_STEPS = 6
+FIRST_TOKEN_TIMEOUT_S = {"text": 8.0, "voice": 4.0}
+TURN_TIMEOUT_S = {"text": 20.0, "voice": 12.0}
+TOKEN_BUDGET = 60_000
+POLICY_BLOCKS = frozenset(
+    {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
+)
+NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
+
+
+class AgentLLM(Protocol):
+    model: str
+    fallback_model: str
+
+    def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        *,
+        first_token_timeout: float,
+        model: str | None = None,
+        chaos: ChaosFlags | None = None,
+        tool_choice: str = "auto",
+    ) -> AsyncIterator[Any]: ...
+
+    async def complete_json(
+        self, messages: list[dict[str, Any]], schema: type[Any], *, timeout_s: float, model: str | None = None
+    ) -> tuple[Any, Usage]: ...
+
+
+@dataclass
+class Deps:
+    pool: asyncpg.Pool
+    llm: AgentLLM
+    store: MemoryStore
+    retriever: Retriever
+    rules: PolicyRules
+    pricing: Pricing
+    classifier_model: str
+    tracer_sinks: list[SpanSink] = field(default_factory=list)
+    summarizer: Summarizer | None = None
+
+
+@dataclass
+class TurnContext:
+    session_id: str
+    turn_id: str
+    mode: Mode
+    preemptive: bool
+    deps: Deps
+
+
+async def run_turn(ctx: TurnContext, user_text: str) -> AsyncIterator[AgentEvent]:
+    async for event in _Turn(ctx, user_text).run():
+        yield event
+
+
+class _Turn:
+    def __init__(self, ctx: TurnContext, user_text: str) -> None:
+        self.ctx, self.d, self.text, self.mode = ctx, ctx.deps, user_text.strip(), ctx.mode
+        self.t0 = time.perf_counter()
+        self.spans: asyncio.Queue[Span] = asyncio.Queue()
+        self.tracer = Tracer(ctx.session_id, ctx.turn_id, [*self.d.tracer_sinks, queue_sink(self.spans)])
+        self.usages: list[Usage] = []
+        self.ttft_ms: int | None = None
+        self.final_text = ""
+        self.failed = False
+        self.history: list[StoredMessage] = []
+        self.facts = SessionFacts()
+        self.chaos = ChaosFlags()
+        self.summary = ""
+        self.cite_map: dict[str, str] = {}
+        self.last_chunks: list[dict[str, Any]] = []
+        self.searched = False
+        self.needs_g3 = False
+        self.escalate_reason: str | None = None
+        self.ticket_id: str | None = None
+
+    # ------------------------------------------------------------------ lifecycle
+
+    async def run(self) -> AsyncIterator[AgentEvent]:
+        store = self.d.store
+        conv = await store.load(self.ctx.session_id)
+        self.facts, self.chaos, self.summary = conv.facts, conv.chaos, conv.summary
+        self.history = list(conv.messages)
+        await self._persist(StoredMessage(role="user", mode=self.mode, content=self.text))
+
+        async with self.tracer.span("turn", "turn", mode=self.mode, preemptive=self.ctx.preemptive):
+            if await store.tokens_used(self.ctx.session_id) > TOKEN_BUDGET:
+                yield self._error("budget", retryable=False)
+            else:
+                async for ev in self._route():
+                    yield ev
+                    for s in self._drain_spans():
+                        yield s
+        for s in self._drain_spans():
+            yield s
+        yield await self._finalize()
+
+    async def _finalize(self) -> TurnEndEvent:
+        store, sid = self.d.store, self.ctx.session_id
+        await store.save_facts(sid, self.facts)
+        await store.save_chaos(sid, self.chaos)
+        total = Usage(model=self.d.llm.model)
+        for u in self.usages:
+            total = total + Usage(
+                model=total.model,
+                input_tokens=u.input_tokens,
+                output_tokens=u.output_tokens,
+                cached_tokens=u.cached_tokens,
+            )
+        await store.add_tokens(sid, total.input_tokens + total.output_tokens)
+        await store.finish_turn(
+            self.ctx.turn_id,
+            {"text": self.final_text, "ticket_id": self.ticket_id},
+            status="failed" if self.failed else "done",
+        )
+        if self.d.summarizer is not None and len(self.history) > WINDOW:
+            asyncio.get_running_loop().create_task(store.maybe_summarize(sid, self.d.summarizer))
+        return TurnEndEvent(
+            turn_id=self.ctx.turn_id,
+            text=self.final_text,
+            usage=total,
+            cost_usd=round(sum(cost_usd(u, self.d.pricing) for u in self.usages), 6),
+            latency_ms=int((time.perf_counter() - self.t0) * 1000),
+            ttft_ms=self.ttft_ms,
+        )
+
+    def _drain_spans(self) -> list[SpanEvent]:
+        out = []
+        while not self.spans.empty():
+            out.append(SpanEvent(span=self.spans.get_nowait()))
+        return out
+
+    # ------------------------------------------------------------------ routing (spec §6.4)
+
+    async def _route(self) -> AsyncIterator[AgentEvent]:
+        pending = self.facts.pending_confirmation
+        last_assistant = next(
+            (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
+        )
+        async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
+            intent, usage, timed_out = await classify_intent(
+                self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
+            )
+            s.set(intent=intent, timed_out=timed_out)
+        if usage:
+            self.usages.append(usage)
+
+        if intent in ("out_of_scope", "abusive"):
+            yield GuardEvent(layer="G1", decision="decline", detail=intent)
+            copy = {
+                ("out_of_scope", "text"): prompts.DECLINE_TEXT,
+                ("out_of_scope", "voice"): prompts.DECLINE_VOICE,
+                ("abusive", "text"): prompts.ABUSE_TEXT,
+                ("abusive", "voice"): prompts.ABUSE_VOICE,
+            }
+            async for ev in self._say(copy[(intent, self.mode)]):
+                yield ev
+            return
+        yield GuardEvent(layer="G1", decision=intent, detail="classifier timeout" if timed_out else None)
+
+        if intent == "human_request":
+            async for ev in self._escalate("customer_request", f"Customer asked for a human: {self.text}"):
+                yield ev
+            return
+
+        if pending is not None and intent == "affirm":
+            async for ev in self._run_tool(
+                pending.tool, pending.args, f"confirm_{self.ctx.turn_id[:8]}", confirmed=True
+            ):
+                yield ev
+        elif pending is not None and intent == "deny":
+            self.facts.pending_confirmation = None
+
+        async for ev in self._loop(tools=None if intent == "chitchat" else openai_tools()):
+            yield ev
+
+    # ------------------------------------------------------------------ the bounded tool loop
+
+    async def _loop(self, tools: list[dict[str, Any]] | None) -> AsyncIterator[AgentEvent]:
+        for step in range(MAX_STEPS + 1):
+            if step == MAX_STEPS:
+                yield self._error("budget", retryable=False)
+                return
+            if time.perf_counter() - self.t0 > TURN_TIMEOUT_S[self.mode]:
+                yield self._error("timeout", retryable=True)
+                return
+            buffer = self.needs_g3  # verify band: hold the answer until G3 passes
+            text, call_id, call_name, call_args = "", None, None, ""
+            async with self.tracer.span("llm", f"llm step {step + 1}", model=self.d.llm.model) as s:
+                try:
+                    async for delta in self.d.llm.stream(
+                        self._messages(),
+                        tools,
+                        first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
+                        chaos=self.chaos,
+                    ):
+                        if isinstance(delta, TextDelta):
+                            text += delta.text
+                            if not buffer:
+                                yield self._token(delta.text)
+                        elif isinstance(delta, ToolCallDelta):
+                            call_id = call_id or delta.id
+                            call_name = call_name or delta.name
+                            call_args += delta.args_fragment
+                        elif isinstance(delta, UsageDelta):
+                            self.usages.append(delta.usage)
+                            s.set(
+                                input_tokens=delta.usage.input_tokens,
+                                output_tokens=delta.usage.output_tokens,
+                                cached_tokens=delta.usage.cached_tokens,
+                            )
+                        elif isinstance(delta, Done):
+                            s.set(model=delta.model, finish_reason=delta.finish_reason)
+                except LLMUnavailable as e:
+                    s.set(error=e.kind)
+                    yield self._error(e.kind, retryable=True, retry_after=e.retry_after)
+                    return
+
+            if call_name:
+                try:
+                    args = json.loads(call_args or "{}")
+                except json.JSONDecodeError:
+                    args = {"__unparseable__": call_args}
+                async for ev in self._run_tool(call_name, args, call_id or f"call_{step}", preamble=text):
+                    yield ev
+                if self.escalate_reason:
+                    async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
+                        yield ev
+                    return
+                continue
+
+            async for ev in self._finish_answer(text, streamed=not buffer):
+                yield ev
+            return
+
+    async def _finish_answer(self, text: str, *, streamed: bool) -> AsyncIterator[AgentEvent]:
+        text = text.strip()
+        if not streamed:  # verify band: G4 (citations) then G3 (grounding) before anything is shown
+            yield StatusEvent(label="Verifying answer…")
+            if self.mode == "text" and not has_citation(text):
+                yield GuardEvent(layer="G4", decision="missing_citation")
+                supported = False
+            else:
+                async with self.tracer.span("guard", "G3", model=self.d.classifier_model) as s:
+                    result, usage = await check_grounding(
+                        self.d.llm, self.d.classifier_model, text, self.last_chunks
+                    )
+                    s.set(supported=result.supported, unsupported_claims=result.unsupported_claims)
+                if usage:
+                    self.usages.append(usage)
+                supported = result.supported
+                yield GuardEvent(
+                    layer="G3",
+                    decision="supported" if supported else "unsupported",
+                    detail="; ".join(result.unsupported_claims) or None,
+                )
+            if not supported:
+                async for ev in self._escalate("low_confidence", self._escalation_summary()):
+                    yield ev
+                return
+            yield self._token(text)
+        elif self.searched and self.mode == "text" and not has_citation(text):
+            yield GuardEvent(layer="G4", decision="warn_missing_citation")
+
+        ids = cited_chunk_ids(text, self.cite_map)
+        if ids:
+            yield CitationEvent(chunk_ids=ids)
+        self.final_text = text
+        await self._persist(StoredMessage(role="assistant", mode=self.mode, content=text))
+
+    # ------------------------------------------------------------------ tools
+
+    def _tool_ctx(self, confirmed: bool) -> ToolContext:
+        recent = [{"role": m.role, "content": m.content} for m in self.history if m.content][-6:]
+        return ToolContext(
+            pool=self.d.pool,
+            facts=self.facts,
+            rules=self.d.rules,
+            session_id=self.ctx.session_id,
+            turn_id=self.ctx.turn_id,
+            preemptive=self.ctx.preemptive,
+            confirmed=confirmed,
+            chaos=self.chaos,
+            retriever=self.d.retriever,
+            ticket_context={"recent_messages": redact(recent), "mode": self.mode},
+        )
+
+    async def _run_tool(
+        self, name: str, args: dict[str, Any], call_id: str, *, confirmed: bool = False, preamble: str = ""
+    ) -> AsyncIterator[AgentEvent]:
+        spec = REGISTRY.get(name)
+        yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
+        async with self.tracer.span("tool", name, args=args, confirmed=confirmed) as s:
+            task = asyncio.ensure_future(execute(name, args, self._tool_ctx(confirmed)))
+            # A write must finish even if the client disconnects mid-turn (no half-done refunds).
+            result: ToolResult = await (asyncio.shield(task) if spec and spec.writes else task)
+            s.set(
+                ok=result.ok, attempts=result.attempts, error_code=result.error.code if result.error else None
+            )
+        code = result.error.code if result.error else None
+        yield ToolEndEvent(
+            name=name,
+            ok=result.ok,
+            duration_ms=result.duration_ms,
+            error_code=code,
+            summary=_summarize(name, result),
+        )
+        if code and code not in NOT_GATE_CODES:
+            yield GuardEvent(
+                layer="G5",
+                decision="needs_confirmation" if code == "needs_confirmation" else f"blocked:{code}",
+                detail=result.error.message if result.error else None,
+            )
+
+        await self._persist(
+            StoredMessage(
+                role="assistant",
+                mode=self.mode,
+                content=preamble.strip(),
+                tool_name=name,
+                tool_call_id=call_id,
+                tool_args=args,
+            )
+        )
+        await self._persist(
+            StoredMessage(
+                role="tool",
+                mode=self.mode,
+                tool_name=name,
+                tool_call_id=call_id,
+                tool_result=result.model_dump(mode="json", exclude={"duration_ms"}),
+            )
+        )
+
+        if name == "search_policies" and result.ok and result.data:
+            self.searched = True
+            band, conf = result.data["band"], float(result.data["confidence"])
+            self.last_chunks = result.data["chunks"]
+            self.cite_map = {c["cite"]: c["id"] for c in self.last_chunks}
+            yield GuardEvent(layer="G2", decision=band, score=conf)
+            if band == "escalate":
+                self.escalate_reason = "low_confidence"
+            elif band == "verify":
+                self.needs_g3 = True
+        if name == "create_escalation_ticket" and result.ok and result.data:
+            self.ticket_id = result.data["ticket_id"]
+            yield EscalatedEvent(ticket_id=result.data["ticket_id"], reason_code=result.data["reason_code"])
+        if code in POLICY_BLOCKS:
+            self.facts.pending_confirmation = PendingAction(
+                tool="create_escalation_ticket",
+                args={
+                    "reason_code": "policy_block",
+                    "summary": f"Blocked by policy ({code}): {self.text}"[:600],
+                },
+                idempotency_key="",
+                proposed_turn_id=self.ctx.turn_id,
+                summary="Escalate this to a human agent",
+            )
+        if code == "locked_out" or (code == "verification_failed" and self.facts.pin_attempts >= 3):
+            self.escalate_reason = "locked_out"
+
+    async def _escalate(self, reason: str, summary: str) -> AsyncIterator[AgentEvent]:
+        self.escalate_reason = None
+        async for ev in self._run_tool(
+            "create_escalation_ticket",
+            {"reason_code": reason, "summary": summary},
+            f"esc_{self.ctx.turn_id[:8]}",
+        ):
+            yield ev
+        if not self.ticket_id:
+            async for ev in self._say(prompts.ERROR_COPY["upstream"]):
+                yield ev
+            return
+        voice = self.mode == "voice"
+        template = {
+            "customer_request": prompts.HUMAN_VOICE if voice else prompts.HUMAN_TEXT,
+            "locked_out": prompts.LOCKED_VOICE if voice else prompts.LOCKED_TEXT,
+        }.get(reason, prompts.HANDOFF_VOICE if voice else prompts.HANDOFF_TEXT)
+        async for ev in self._say(template.format(ticket_id=self.ticket_id)):
+            yield ev
+
+    def _escalation_summary(self) -> str:
+        return f"Customer asked: {self.text}"[:600]
+
+    # ------------------------------------------------------------------ helpers
+
+    def _messages(self) -> list[dict[str, Any]]:
+        return (
+            [{"role": "system", "content": prompts.system_prompt(self.mode)}]
+            + [m.to_openai() for m in self.history]
+            + [{"role": "system", "content": prompts.facts_note(self.facts, self.summary)}]
+        )
+
+    async def _persist(self, msg: StoredMessage) -> None:
+        self.history.append(msg)
+        await self.d.store.append(self.ctx.session_id, self.ctx.turn_id, msg)
+
+    def _token(self, text: str) -> TokenEvent:
+        if self.ttft_ms is None:
+            self.ttft_ms = int((time.perf_counter() - self.t0) * 1000)
+        return TokenEvent(text=text)
+
+    async def _say(self, copy: str) -> AsyncIterator[AgentEvent]:
+        yield self._token(copy)
+        self.final_text = copy
+        await self._persist(StoredMessage(role="assistant", mode=self.mode, content=copy))
+
+    def _error(
+        self,
+        kind: Literal["timeout", "rate_limited", "upstream", "tool_failure", "budget"],
+        *,
+        retryable: bool,
+        retry_after: float | None = None,
+    ) -> ErrorEvent:
+        self.failed = True
+        message = prompts.ERROR_COPY[kind].format(n=int(retry_after or 2))
+        return ErrorEvent(kind=kind, retryable=retryable, user_message=message, retry_after=retry_after)
+
+
+def _summarize(name: str, r: ToolResult) -> str:
+    if not r.ok:
+        return r.error.message if r.error else "failed"
+    data = r.data or {}
+    if name == "verify_customer":
+        return f"Verified {data.get('name')} · {data.get('tier')} plan"
+    if name == "search_policies":
+        return f"{len(data.get('chunks', []))} passages · confidence {data.get('confidence')}"
+    if name == "issue_refund":
+        return f"Refund {data.get('refund_id')} · ${int(data.get('amount_cents', 0)) / 100:,.2f}"
+    if name == "create_escalation_ticket":
+        return f"Ticket {data.get('ticket_id')} · {data.get('priority')} priority"
+    if name == "get_account_overview":
+        return f"{len(data.get('orders', []))} orders · {data.get('tier')} plan"
+    return "done"
