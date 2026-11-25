@@ -10,13 +10,13 @@ import hashlib
 from pathlib import Path
 
 import asyncpg
-import numpy as np
 from openai import AsyncOpenAI
 
 from core.config.settings import get_settings
 from core.db.pool import create_pool
 from core.rag.chunker import chunk_markdown, parse_doc
 from core.rag.embeddings import Embedder, OpenAIEmbedder
+from core.rag.retriever import vector_literal
 
 POLICIES = Path(__file__).resolve().parents[2] / "data" / "policies"
 CHUNKER_VERSION = "2"  # bump when chunker.py output changes (v2: stable heading-path chunk ids)
@@ -65,7 +65,7 @@ async def ingest(
             await conn.executemany(
                 """INSERT INTO chunks (id, document_id, ordinal, heading_path, content, token_count,
                                        applies_to_tiers, embedding)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8)""",
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8::vector)""",
                 [
                     (
                         c.id,
@@ -75,7 +75,7 @@ async def ingest(
                         c.content,
                         c.token_count,
                         list(c.applies_to_tiers),
-                        np.array(v, dtype=np.float32),
+                        vector_literal(v),
                     )
                     for c, v in zip(chunks, vectors, strict=True)
                 ],

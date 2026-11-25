@@ -4,7 +4,6 @@ fused with Reciprocal Rank Fusion (k=60), top-5 returned with a G2 confidence sc
 import re
 
 import asyncpg
-import numpy as np
 from pydantic import BaseModel
 
 from core.config.rules import Tier
@@ -24,9 +23,9 @@ WITH filt AS (
              ELSE $3::text = ANY(applies_to_tiers) END
 ),
 vec AS (
-  SELECT id, 1 - (embedding <=> $1) AS cos,
-         row_number() OVER (ORDER BY embedding <=> $1) AS rnk
-  FROM filt ORDER BY embedding <=> $1 LIMIT {CANDIDATES}
+  SELECT id, 1 - (embedding <=> $1::vector) AS cos,
+         row_number() OVER (ORDER BY embedding <=> $1::vector) AS rnk
+  FROM filt ORDER BY embedding <=> $1::vector LIMIT {CANDIDATES}
 ),
 fts AS (
   SELECT id, row_number() OVER (ORDER BY ts_rank_cd(tsv, q) DESC) AS rnk
@@ -34,7 +33,8 @@ fts AS (
   WHERE $2 <> '' AND tsv @@ q
   ORDER BY ts_rank_cd(tsv, q) DESC LIMIT {CANDIDATES}
 )
-SELECT f.id, f.heading_path, f.content, 1 - (f.embedding <=> $1) AS cos, v.rnk AS vec_rank, t.rnk AS fts_rank
+SELECT f.id, f.heading_path, f.content, 1 - (f.embedding <=> $1::vector) AS cos,
+       v.rnk AS vec_rank, t.rnk AS fts_rank
 FROM filt f LEFT JOIN vec v ON v.id = f.id LEFT JOIN fts t ON t.id = f.id
 WHERE v.id IS NOT NULL OR t.id IS NOT NULL
 """
@@ -53,6 +53,12 @@ class RetrievalResult(BaseModel):
     confidence: float
     band: Band
     lexical_hit: bool
+
+
+def vector_literal(v: list[float]) -> str:
+    """pgvector text form '[0.1,0.2,…]', cast with ::vector in SQL. Works on ANY connection: no dependence
+    on a per-connection codec (which silently breaks if the extension is created or recreated later)."""
+    return "[" + ",".join(f"{x:.7g}" for x in v) + "]"
 
 
 def rrf(rank_lists: list[list[str]], k: int = 60) -> list[tuple[str, float]]:
@@ -78,7 +84,7 @@ class Retriever:
 
     async def search(self, query: str, tier: Tier | None, k: int = 5) -> RetrievalResult:
         [vec] = await self._embedder.embed([query])
-        rows = await self._pool.fetch(_SQL, np.array(vec, dtype=np.float32), _or_query(query), tier)
+        rows = await self._pool.fetch(_SQL, vector_literal(vec), _or_query(query), tier)
         by_id = {r["id"]: r for r in rows}
         vec_list = [r["id"] for r in sorted((r for r in rows if r["vec_rank"]), key=lambda r: r["vec_rank"])]
         fts_list = [r["id"] for r in sorted((r for r in rows if r["fts_rank"]), key=lambda r: r["fts_rank"])]
