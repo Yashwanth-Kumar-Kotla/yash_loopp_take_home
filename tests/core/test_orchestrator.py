@@ -960,3 +960,17 @@ async def test_kb_question_keeps_speculation_that_searches(pool: asyncpg.Pool) -
     sid = await deps.store.create_session()
     await turn(deps, sid, "How do I reset my password?")
     assert llm.forced == [] and llm.calls == 2
+
+
+async def test_kb_question_with_credentials_verifies_before_searching(pool: asyncpg.Pool) -> None:
+    """Live: 'I'm ent.eli@…, PIN 3333. How do we set up SSO?' was searched BEFORE verification, so the search
+    only saw public docs (SSO is Enterprise-only). With credentials in the message, verify first."""
+    eli = ("verify_customer", {"email": "ent.eli@example.com", "pin": "3333"})
+    llm = FakeLLM(
+        [eli, ("search_policies", {"query": "sso okta"}), "Set up SAML SSO in Admin [c1]."],
+        intents=["in_scope+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I'm ent.eli@example.com with PIN 3333. How do we set up SSO with Okta?")
+    assert [e.name for e in of(ev, "tool_start")] == ["verify_customer", "search_policies"]

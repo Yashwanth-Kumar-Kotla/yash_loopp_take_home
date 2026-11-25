@@ -389,7 +389,10 @@ class _Turn:
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope"
-        if self.needs_kb and prefetch is not None and not self.searched:
+        gave_credentials = not self.facts.verified_customer_id and bool(_EMAIL.search(self.text))
+        if self.needs_kb and prefetch is not None and not self.searched and not gave_credentials:
+            # (with credentials in the message, let the model verify first: a search before verification only
+            # sees public docs, and the final-answer gate still guarantees a search happens)
             # A policy answer must come from retrieval. If the speculative step starts by writing text instead
             # of searching, stop it now (live trace: a 2.3 s answer from memory was drafted, then discarded).
             head = await prefetch.first()
