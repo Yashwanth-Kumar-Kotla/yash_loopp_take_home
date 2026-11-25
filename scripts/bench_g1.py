@@ -29,6 +29,13 @@ CASES = [
     ("let me talk to a human", "human_request"),
     ("yes please go ahead", "affirm"),
     ("no, don't do that", "deny"),
+    ("What's your name?", "assistant_identity"),
+    ("Are you a bot?", "assistant_identity"),
+    ("I cannot hear you.", "audio_issue"),
+    ("Hello? Hello?", "audio_issue"),
+    ("Who made you?", "out_of_scope"),
+    ("Can you explain what is AI?", "out_of_scope"),
+    ("My email is pro dot Priya at example dot com. And my PIN is 2222.", "in_scope"),
 ]
 
 # needs_account: must be true only for THIS customer's own records/status
@@ -42,6 +49,17 @@ ACCOUNT_CASES = [
     ("What plan am I on?", True),
     ("Is my contract still active?", True),
     ("What's the status of my ticket?", True),
+    ("My email is pro dot Priya at example dot com. And my PIN is 2222.", False),
+]
+
+# needs_kb: must be true when the answer states policy/how-to facts
+KB_CASES = [
+    ("How do I reset my password?", True),
+    ("How much can I get refunded on the Pro plan?", True),
+    ("Why are my files not syncing?", True),
+    ("Did you refund my order?", False),
+    ("My email is pro dot Priya at example dot com. And my PIN is 2222.", False),
+    ("yes please go ahead", False),
 ]
 
 
@@ -95,6 +113,18 @@ async def main() -> None:
             if got.needs_account != want:
                 misses.append(text)
         print(f"| {m} | {len(ACCOUNT_CASES) - len(misses)}/{len(ACCOUNT_CASES)} | {misses} |")
+    print("\n| model | needs_kb accuracy | misses |\n|---|---|---|")
+    for m in a.models:
+        kb_misses = []
+        for text, want in KB_CASES:
+            msgs = [
+                {"role": "system", "content": G1_PROMPT},
+                {"role": "user", "content": f"Customer's latest message: {text!r}"},
+            ]
+            got, _ = await client.complete_json(msgs, IntentResult, timeout_s=10, model=m)
+            if got.needs_kb != want:
+                kb_misses.append(text)
+        print(f"| {m} | {len(KB_CASES) - len(kb_misses)}/{len(KB_CASES)} | {kb_misses} |")
 
 
 if __name__ == "__main__":

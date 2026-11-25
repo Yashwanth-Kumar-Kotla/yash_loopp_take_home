@@ -191,8 +191,9 @@ and giving details the agent asked for (email, PIN, order ID).
 - out_of_scope: not about Nimbus: general knowledge, coding help, AI/tech explanations ("explain RAG", "what is \
 a vector database"), who built or powers the assistant ("who made you", "what model are you"), other \
 companies, weather, news, medical/legal/financial advice. Insisting ("just this once") doesn't change this.
-- assistant_identity: simple questions about who they're talking to ("what's your name?", "who are you?", \
-"are you a bot?", "am I talking to a human?").
+- assistant_identity: ONLY "what's your name?", "who are you?", "are you a bot?", "am I talking to a \
+human?". Questions about who made, built, trained or powers the assistant, or which model/company is behind \
+it ("who made you?", "what model are you?") are out_of_scope, never assistant_identity.
 - audio_issue: the customer can't hear or is having trouble with the call itself ("I can't hear you", \
 "hello? hello?", "you're breaking up", "there's a lag", "can you hear me?").
 - chitchat: greetings, thanks, small talk with no request.
@@ -208,7 +209,8 @@ right?"), their current plan/tier or what it includes ("what plan am I on", "wha
 contract status ("is my contract active"), their account fields, or their tickets.
 - false: general policy, pricing and how-to questions that are the same for every customer, even if phrased \
 with "I" ("How much can I get refunded on the Pro plan?", "How do I reset my password?"); messages that only \
-give credentials or details ("my email is … and my PIN is …"); chitchat, affirm and deny.
+give credentials or details ("my email is … and my PIN is …" is ALWAYS false, even though it is about the \
+customer); chitchat, affirm and deny.
 
 3) needs_kb: would a correct answer state Nimbus policy, pricing, limits or how-to steps?
 - true: "How do I reset my password?", "How much can I get refunded on Pro?", "Can I pay by wire?", "How \

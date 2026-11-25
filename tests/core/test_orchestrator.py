@@ -38,8 +38,10 @@ class FakeLLM:
         grounded: bool = True,
         g1_delay: float = 0.0,
         ttft_delay: float = 0.0,
+        word_delay: float = 0.0,
     ) -> None:
-        self.g1_delay, self.ttft_delay = g1_delay, ttft_delay
+        self.g1_delay, self.ttft_delay, self.word_delay = g1_delay, ttft_delay, word_delay
+        self.words_emitted = 0
         self.cancelled_streams = 0
         self.steps = list(steps)
         self.intents = list(intents or [])
@@ -82,6 +84,9 @@ class FakeLLM:
             raise step
         if isinstance(step, str):
             for word in step.split(" "):
+                if self.word_delay:
+                    await asyncio.sleep(self.word_delay)
+                self.words_emitted += 1
                 yield TextDelta(text=word + " ")
         else:
             name, args = step
@@ -929,3 +934,29 @@ async def test_identity_and_audio_repair_copy(pool: asyncpg.Pool, intent: str, m
     ev = await turn(deps, sid, "what's your name?", mode=mode)
     assert text_of(ev) == getattr(prompts, copy)
     assert of(ev, "tool_start") == [] and await tickets(pool) == []
+
+
+async def test_kb_question_cancels_a_speculative_text_draft_early(pool: asyncpg.Pool) -> None:
+    """Live trace: the speculative step wrote a 2.3 s answer from memory, which was then discarded. When G1
+    says needs_kb and the speculation starts with text, cancel it at once and force the search."""
+    draft = "From memory: use the forgot password link on the sign in page then check your inbox."
+    llm = FakeLLM([draft, "Use Forgot password [c1]."], intents=["in_scope+kb"], word_delay=0.02)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How do I reset my password?")
+    assert llm.forced == ["search_policies"]
+    assert llm.calls == 3  # speculation (cut short) → forced search → grounded answer
+    assert "From memory" not in text_of(ev)
+    draft_words = len(draft.split())
+    assert llm.words_emitted - len("Use Forgot password [c1].".split()) <= 2 < draft_words  # cut at word 1
+
+
+async def test_kb_question_keeps_speculation_that_searches(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(
+        [("search_policies", {"query": "reset password"}), "Use Forgot password [c1]."],
+        intents=["in_scope+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "How do I reset my password?")
+    assert llm.forced == [] and llm.calls == 2

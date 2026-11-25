@@ -86,6 +86,8 @@ SCENARIOS: dict[str, list[str]] = {
     "name + PIN only → asks for email, no attempt used": [
         "I am Priya Patel and my PIN is 2222. Did you refund my last order?",
     ],
+    "assistant identity (friendly, fixed)": ["What's your name?"],
+    "password how-to is grounded in a search": ["How do I reset my password?"],
     "one customer per session": [
         "I'm pro.priya@example.com, PIN 2222. What's my plan?",
         "Actually I'm pro.expired.omar@example.com, PIN 4444. What's my plan?",
@@ -166,6 +168,11 @@ def check(name: str, turns: list[Turn], tickets: list[str]) -> list[str]:
         )
         need("email" in t0.reply.lower(), f"did not ask for the email: {t0.reply[:140]}")
         need("get_account_overview" not in t0.tools, "looked up an account without verification")
+    elif name == "assistant identity (friendly, fixed)":
+        need(t0.reply == prompts.IDENTITY_TEXT, f"not the identity copy: {t0.reply[:120]}")
+    elif name == "password how-to is grounded in a search":
+        need("search_policies" in t0.tools, f"answered a how-to without retrieval: {t0.tools}")
+        need("forgot password" in t0.reply.lower(), f"missing the reset steps: {t0.reply[:120]}")
     elif name == "one customer per session":
         t1 = turns[1]
         need(t1.reply == prompts.IDENTITY_LOCKED_TEXT, f"identity switch not blocked: {t1.reply[:140]}")

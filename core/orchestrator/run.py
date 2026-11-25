@@ -142,6 +142,7 @@ class _Prefetch:
 
     def __init__(self, stream: AsyncIterator[Any]) -> None:
         self._q: asyncio.Queue[Any] = asyncio.Queue()
+        self._head: list[Any] = []
         self._task = asyncio.ensure_future(self._pump(stream))
 
     async def _pump(self, stream: AsyncIterator[Any]) -> None:
@@ -155,9 +156,15 @@ class _Prefetch:
             return
         self._q.put_nowait(_END)
 
+    async def first(self) -> Any:
+        """Wait for the first item without consuming it (it is replayed by __aiter__)."""
+        if not self._head:
+            self._head.append(await self._q.get())
+        return self._head[0]
+
     async def __aiter__(self) -> AsyncIterator[Any]:
         while True:
-            item = await self._q.get()
+            item = self._head.pop(0) if self._head else await self._q.get()
             if item is _END:
                 return
             if isinstance(item, BaseException):
@@ -382,6 +389,15 @@ class _Turn:
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope"
+        if self.needs_kb and prefetch is not None and not self.searched:
+            # A policy answer must come from retrieval. If the speculative step starts by writing text instead
+            # of searching, stop it now (live trace: a 2.3 s answer from memory was drafted, then discarded).
+            head = await prefetch.first()
+            if not (isinstance(head, ToolCallDelta) and head.name == "search_policies"):
+                await prefetch.cancel()
+                prefetch = None
+                self.kb_forced = True
+                self.force_tool = "search_policies"
         if self.needs_account and self.facts.verified_customer_id:
             if prefetch is not None:  # the speculative step ran without the fresh account data
                 await prefetch.cancel()
