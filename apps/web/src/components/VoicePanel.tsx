@@ -8,13 +8,14 @@ import {
   LiveKitRoom,
   RoomAudioRenderer,
   useDataChannel,
+  useConnectionState,
   useLocalParticipant,
   useTrackVolume,
   useTranscriptions,
   useVoiceAssistant,
 } from "@livekit/components-react";
-import type { LocalAudioTrack } from "livekit-client";
-import { useMemo } from "react";
+import { ConnectionState, type LocalAudioTrack } from "livekit-client";
+import { useEffect, useMemo, useRef } from "react";
 import { parseVoiceEnvelope, type VoiceEvent } from "@/lib/events";
 
 export type VoiceConn = { token: string; url: string };
@@ -45,7 +46,9 @@ export function VoicePanel({
       serverUrl={conn.url}
       token={conn.token}
       connect
-      audio
+      // Mic is NOT published on connect: CallBar enables it once the room reports "connected", so a
+      // publish can never race a connection that is still negotiating (or being torn down).
+      audio={false}
       video={false}
       onDisconnected={onEnd}
       onMediaDeviceFailure={() =>
@@ -59,14 +62,37 @@ export function VoicePanel({
       }}
     >
       <RoomAudioRenderer />
-      <CallBar onEvent={onEvent} onEnd={onEnd} />
+      <CallBar onEvent={onEvent} onEnd={onEnd} onFail={onFail} />
     </LiveKitRoom>
   );
 }
 
-function CallBar({ onEvent, onEnd }: { onEvent: (turnId: string | null, ev: VoiceEvent) => void; onEnd: () => void }) {
+function CallBar({
+  onEvent,
+  onEnd,
+  onFail,
+}: {
+  onEvent: (turnId: string | null, ev: VoiceEvent) => void;
+  onEnd: () => void;
+  onFail: (message: string) => void;
+}) {
   const { state, audioTrack, agent } = useVoiceAssistant();
   const { localParticipant, microphoneTrack, isMicrophoneEnabled } = useLocalParticipant();
+  const connection = useConnectionState();
+  const micRequested = useRef(false);
+
+  useEffect(() => {
+    if (connection !== ConnectionState.Connected || micRequested.current) return;
+    micRequested.current = true;
+    localParticipant.setMicrophoneEnabled(true).catch((e: Error) => {
+      const blocked = /permission|notallowed|denied/i.test(`${e.name} ${e.message}`);
+      onFail(
+        blocked
+          ? "Microphone blocked. Allow microphone access for this site (the icon in the address bar), then switch to Voice again."
+          : `Couldn't start the microphone: ${e.message}`,
+      );
+    });
+  }, [connection, localParticipant, onFail]);
   const micVolume = useTrackVolume(microphoneTrack?.track as LocalAudioTrack | undefined);
   const transcriptions = useTranscriptions();
 
@@ -84,6 +110,7 @@ function CallBar({ onEvent, onEnd }: { onEvent: (turnId: string | null, ev: Voic
   }, [transcriptions, localParticipant.identity, agent?.identity]);
 
   const live = state === "speaking" || state === "thinking";
+  const status = connection !== ConnectionState.Connected ? (connection === ConnectionState.Reconnecting ? "Reconnecting…" : "Connecting…") : STATE_COPY[state] ?? state;
   return (
     <div className="rise flex items-center gap-5 rounded-xl border border-ink/15 bg-ink px-5 py-3.5 text-paper shadow-[0_18px_40px_-20px_rgba(22,20,15,0.6)]">
       <div className="flex w-[150px] shrink-0 flex-col items-start gap-1.5">
@@ -92,7 +119,7 @@ function CallBar({ onEvent, onEnd }: { onEvent: (turnId: string | null, ev: Voic
         </div>
         <div className="flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-[0.16em]">
           <span className={`h-1.5 w-1.5 rounded-full ${live ? "bg-signal pulse-dot" : "bg-ok"}`} />
-          {STATE_COPY[state] ?? state}
+          {status}
         </div>
       </div>
 
