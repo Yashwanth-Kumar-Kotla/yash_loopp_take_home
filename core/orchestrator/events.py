@@ -45,6 +45,7 @@ class TokenEvent(BaseModel):
 class CitationEvent(BaseModel):
     type: Literal["citation"] = "citation"
     chunk_ids: list[str]
+    tags: list[str] = []  # the [cN] tag used in the answer text, parallel to chunk_ids
 
 
 class EscalatedEvent(BaseModel):

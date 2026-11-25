@@ -40,7 +40,7 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
-from core.orchestrator.guards import check_grounding, cited_chunk_ids, classify_intent, has_citation
+from core.orchestrator.guards import check_grounding, cited_chunks, classify_intent, has_citation
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
@@ -213,7 +213,7 @@ class _Turn:
     async def _finalize(self) -> TurnEndEvent:
         store, sid = self.d.store, self.ctx.session_id
         await store.save_facts(sid, self.facts)
-        await store.save_chaos(sid, self.chaos)
+        await store.clear_chaos_flags(sid, self.chaos.consumed)  # never overwrite flags armed mid-turn
         total = Usage(model=self.d.llm.model)
         for u in self.usages:
             total = total + Usage(
@@ -413,9 +413,9 @@ class _Turn:
         elif self.searched and self.mode == "text" and not has_citation(text):
             yield GuardEvent(layer="G4", decision="warn_missing_citation")
 
-        ids = cited_chunk_ids(text, self.cite_map)
-        if ids:
-            yield CitationEvent(chunk_ids=ids)
+        cites = cited_chunks(text, self.cite_map)
+        if cites:
+            yield CitationEvent(chunk_ids=[c for _, c in cites], tags=[t for t, _ in cites])
         self.final_text = text
         await self._persist(StoredMessage(role="assistant", mode=self.mode, content=text))
 

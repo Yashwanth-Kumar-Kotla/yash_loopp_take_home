@@ -70,9 +70,14 @@ async def check_grounding(
         return GroundingResult(supported=False, unsupported_claims=[f"verifier unavailable: {e}"]), None
 
 
-def cited_chunk_ids(text: str, cite_map: dict[str, str]) -> list[str]:
-    ids = [cite_map[f"c{n}"] for n in _CITE.findall(text) if f"c{n}" in cite_map]
-    return list(dict.fromkeys(ids))
+def cited_chunks(text: str, cite_map: dict[str, str]) -> list[tuple[str, str]]:
+    """(tag, chunk_id) pairs in order of first use, keeping the tag the answer actually used."""
+    seen: dict[str, str] = {}
+    for n in _CITE.findall(text):
+        tag = f"c{n}"
+        if tag in cite_map and tag not in seen:
+            seen[tag] = cite_map[tag]
+    return list(seen.items())
 
 
 def has_citation(text: str) -> bool:

@@ -188,6 +188,7 @@ async def test_refund_chain_event_order(pool: asyncpg.Pool) -> None:
     assert of(ev, "tool_end")[-1].error_code == "needs_confirmation"
     assert "Shall I go ahead?" in text_of(ev)
     assert of(ev, "citation")[0].chunk_ids == ["refunds#1"]
+    assert of(ev, "citation")[0].tags == ["c1"]
     assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
 
     ev2 = await turn(deps, sid, "yes please")
@@ -624,3 +625,44 @@ async def test_unverified_low_confidence_asks_to_verify_no_ticket(pool: asyncpg.
     assert await tickets(pool) == []
     g2 = [g for g in of(ev, "guard") if g.layer == "G2"][0]
     assert g2.decision == "escalate"
+
+
+async def test_chaos_armed_during_a_turn_is_not_overwritten(pool: asyncpg.Pool) -> None:
+    """The turn persists only the flags it CONSUMED; flags armed while it runs must survive."""
+    from core.chaos import ChaosFlags
+
+    llm = FakeLLM(["Refunds go to the card [c1]."], ttft_delay=0.3)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+
+    async def arm_midway() -> None:
+        await asyncio.sleep(0.1)
+        await deps.store.save_chaos(sid, ChaosFlags(rate_limit_next=True))
+
+    await asyncio.gather(turn(deps, sid, "how do refunds work?"), arm_midway())
+    assert (await deps.store.load(sid)).chaos.rate_limit_next is True
+
+
+async def test_consumed_chaos_flag_is_cleared(pool: asyncpg.Pool) -> None:
+    from core.chaos import ChaosFlags
+
+    deps = make_deps(pool, FakeLLM([LLMUnavailable("rate_limited", retry_after=2.0)]))
+    sid = await deps.store.create_session()
+    await deps.store.save_chaos(sid, ChaosFlags(fail_next_tool=True, rate_limit_next=True))
+    llm = FakeLLM([("search_policies", {"query": "x"}), "ok [c1]"])
+    deps = make_deps(pool, llm)
+    await turn(deps, sid, "how do refunds work?")
+    chaos = (await deps.store.load(sid)).chaos
+    assert chaos.fail_next_tool is False  # consumed by the search tool
+    assert chaos.rate_limit_next is True  # FakeLLM doesn't consume it: must remain armed
+
+
+def test_citation_tags_match_the_text() -> None:
+    """The UI must label sources with the SAME tag the answer used ([c1], [c4]), not a renumbering."""
+    from core.orchestrator.guards import cited_chunks
+
+    cite_map = {"c1": "data-privacy#exporting-data", "c2": "billing#x", "c4": "cancellation#after"}
+    assert cited_chunks("Export it [c1]. After cancel [c4]. Again [c1].", cite_map) == [
+        ("c1", "data-privacy#exporting-data"),
+        ("c4", "cancellation#after"),
+    ]

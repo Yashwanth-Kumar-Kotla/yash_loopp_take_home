@@ -24,3 +24,16 @@ async def set_chaos(
     merged = ChaosFlags(**{k: getattr(current, k) or getattr(flags, k) for k in ChaosFlags.model_fields})
     await deps.store.save_chaos(session_id, merged)
     return merged
+
+
+@router.post("/demo/reset")
+async def demo_reset(request: Request, deps: Deps = Depends(d.deps)) -> dict[str, bool]:
+    """Demo-only: undo refunds, tickets and account edits so the Loom scenarios can be replayed."""
+    if not d.settings(request).demo_chaos:
+        raise HTTPException(404)
+    async with deps.pool.acquire() as conn, conn.transaction():
+        await conn.execute("DELETE FROM refunds")
+        await conn.execute("DELETE FROM tickets")
+        await conn.execute("ALTER SEQUENCE ticket_seq RESTART WITH 1042")
+        await conn.execute("UPDATE sessions SET escalated = false")
+    return {"ok": True}

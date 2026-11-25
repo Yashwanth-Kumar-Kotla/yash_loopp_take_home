@@ -44,7 +44,7 @@ LOCKED_VOICE = "For your security I've stopped verification and opened ticket {t
 
 ERROR_COPY = {
     "timeout": "I'm having trouble reaching my reasoning service. You can retry, or I can open a ticket for a human.",
-    "rate_limited": "We're getting a lot of requests — retrying in {n}s.",
+    "rate_limited": "We're getting a lot of requests — please try again in {n}s.",
     "upstream": "Something went wrong on my side. Please try again in a moment.",
     "budget": "This conversation has gotten long for me to handle safely. I can open a ticket for a human agent.",
 }

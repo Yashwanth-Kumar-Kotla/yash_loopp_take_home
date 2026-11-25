@@ -264,3 +264,28 @@ async def test_voice_token_rate_limited(pool: asyncpg.Pool) -> None:
         unknown = await c.post("/voice/token", json={"session_id": str(uuid.uuid4())})
     assert codes == [200, 200, 200, 429]
     assert unknown.status_code == 404
+
+
+async def test_demo_reset_clears_refunds_and_tickets(pool: asyncpg.Pool) -> None:
+    app, sid = await new_app(pool, demo_chaos=True)
+    await pool.execute(
+        "INSERT INTO refunds (order_id, amount_cents, reason, idempotency_key) "
+        "VALUES ('ORD-1182', 7900, 'x', 'k')"
+    )
+    await pool.execute(
+        "INSERT INTO tickets (session_id, priority, reason_code, summary) "
+        "VALUES ($1::uuid, 'low', 'customer_request', 's')",
+        sid,
+    )
+    async with client(app) as c:
+        r = await c.post("/demo/reset")
+    assert r.status_code == 200
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
+    assert await pool.fetchval("SELECT count(*) FROM tickets") == 0
+    assert await pool.fetchval("SELECT count(*) FROM customers") == 5  # seed customers untouched
+
+
+async def test_demo_reset_404_when_disabled(pool: asyncpg.Pool) -> None:
+    app, _ = await new_app(pool, demo_chaos=False)
+    async with client(app) as c:
+        assert (await c.post("/demo/reset")).status_code == 404

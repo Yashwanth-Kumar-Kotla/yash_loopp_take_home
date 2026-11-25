@@ -198,6 +198,15 @@ class MemoryStore:
     async def save_chaos(self, session_id: str, chaos: ChaosFlags) -> None:
         await self._set_state_key(session_id, "chaos", chaos.model_dump(mode="json"))
 
+    async def clear_chaos_flags(self, session_id: str, flags: set[str]) -> None:
+        """Atomically turn OFF only the given flags, so flags armed concurrently (mid-turn) survive."""
+        for flag in sorted(flags):
+            await self.pool.execute(
+                """UPDATE sessions SET state = jsonb_set(state, ARRAY['chaos', $2::text], 'false'::jsonb)
+                   WHERE id = $1::uuid AND state ? 'chaos'""",
+                session_id, flag,
+            )
+
     async def set_mode(self, session_id: str, mode: Mode) -> None:
         await self.pool.execute("UPDATE sessions SET mode = $2 WHERE id = $1::uuid", session_id, mode)
 
