@@ -360,9 +360,9 @@ async def test_three_failed_pins_escalate_locked_out(pool: asyncpg.Pool) -> None
     llm = FakeLLM([bad, "Wrong PIN.", bad, "Wrong PIN.", bad])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
-    await turn(deps, sid, "verify me 0000")
-    await turn(deps, sid, "try 0000 again")
-    ev = await turn(deps, sid, "0000 once more")
+    await turn(deps, sid, "pro.priya@example.com pin 0000")
+    await turn(deps, sid, "pro.priya@example.com try 0000 again")
+    ev = await turn(deps, sid, "pro.priya@example.com 0000 once more")
     assert [t["reason_code"] for t in await tickets(pool)] == ["locked_out"]
     assert text_of(ev) == prompts.LOCKED_TEXT.format(ticket_id=of(ev, "escalated")[0].ticket_id)
 
@@ -814,3 +814,30 @@ async def test_same_email_mentioned_again_is_fine(pool: asyncpg.Pool) -> None:
     await turn(deps, sid, "pro.priya@example.com 2222")
     ev = await turn(deps, sid, "This is still PRO.PRIYA@example.com — what's my plan?")
     assert text_of(ev) != prompts.IDENTITY_LOCKED_TEXT
+
+
+# ---------------------------------------------------------------- verification UX (from the live voice test)
+
+
+async def test_invented_email_is_rejected_and_agent_asks_for_it(pool: asyncpg.Pool) -> None:
+    invented = ("verify_customer", {"email": "priya.patel@example.com", "pin": "2222"})
+    llm = FakeLLM([invented, "Sorry, that didn't work."], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I am Priya Patel and my PIN is 2222. Did you refund my order?", mode="voice")
+    assert of(ev, "tool_end")[0].error_code == "credentials_not_provided"
+    assert text_of(ev) == prompts.MISSING_CREDENTIALS_VOICE.format(what="email")
+    assert (await deps.store.load(sid)).facts.pin_attempts == 0  # no attempt burned
+
+
+async def test_failed_verification_says_it_failed_with_attempts_left(pool: asyncpg.Pool) -> None:
+    wrong = ("verify_customer", {"email": "pro.priya@example.com", "pin": "9999"})
+    llm = FakeLLM([wrong, "What's your email and PIN?"], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "pro.priya@example.com PIN 9999 — did you refund my order?")
+    assert text_of(ev) == prompts.VERIFY_FAILED_TEXT.format(left=2)
+
+
+async def test_voice_prompt_asks_to_read_back_email() -> None:
+    assert "read back" in prompts.VOICE_RULES.lower()

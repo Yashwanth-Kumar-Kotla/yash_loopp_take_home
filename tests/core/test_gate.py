@@ -196,3 +196,32 @@ def test_out_of_scope_is_not_a_ticket_reason() -> None:
 
     with pytest.raises(ValidationError):
         CreateEscalationTicketArgs(reason_code="out_of_scope", summary="weather question")  # type: ignore[arg-type]
+
+
+# ------------------------------------------------------------ credential provenance (model can't invent them)
+
+
+@pytest.mark.parametrize(
+    ("said", "email", "pin", "missing"),
+    [
+        ("I'm pro.priya@example.com, PIN 2222", "pro.priya@example.com", "2222", []),
+        ("I am Priya Patel and my PIN is 2222", "priya.patel@example.com", "2222", ["email"]),
+        ("my email is PRO.PRIYA@example.com", "pro.priya@example.com", "2222", ["PIN"]),
+        ("pro dot priya at example dot com, pin two two two two", "pro.priya@example.com", "2222", []),
+        ("pro.priya@example.com and my code is 2 2 2 2", "pro.priya@example.com", "2222", []),
+        ("nothing useful", "pro.priya@example.com", "2222", ["email", "PIN"]),
+    ],
+)
+def test_missing_credentials(said: str, email: str, pin: str, missing: list[str]) -> None:
+    from core.tools.gate import missing_credentials
+
+    assert missing_credentials(email, pin, session_text=said) == missing
+
+
+def test_used_pin_cannot_be_replayed_but_read_back_flow_works() -> None:
+    from core.tools.gate import missing_credentials
+
+    used = "I'm pro.priya@example.com, PIN ****\nsorry, try again"  # PIN scrubbed after the first attempt
+    assert missing_credentials("pro.priya@example.com", "2222", session_text=used) == ["PIN"]
+    read_back = "pro.priya@example.com pin 2222\nyes that's right"  # unused PIN from the previous turn
+    assert missing_credentials("pro.priya@example.com", "2222", session_text=read_back) == []

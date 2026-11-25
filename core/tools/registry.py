@@ -18,7 +18,7 @@ from core.chaos import ChaosFlags
 from core.config.rules import PolicyRules
 from core.rag.retriever import Retriever
 from core.tools import impl
-from core.tools.gate import WRITE_TOOLS, check, to_cents
+from core.tools.gate import WRITE_TOOLS, check, missing_credentials, to_cents
 from core.tools.schemas import (
     CreateEscalationTicketArgs,
     GetAccountOverviewArgs,
@@ -52,6 +52,9 @@ class ToolContext:
     retriever: Retriever
     timeout_s: float = TOOL_TIMEOUT_S
     ticket_context: dict[str, Any] = field(default_factory=dict)  # e.g. recent messages, guard scores
+    # What the customer actually said (all user messages / this turn). None = provenance not checked
+    # (direct tool tests); the orchestrator always fills them.
+    customer_text: str | None = None
 
 
 Fn = Callable[..., Awaitable[dict[str, Any]]]
@@ -158,6 +161,19 @@ async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> Tool
     except ValidationError as e:
         msg = "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())
         return done(False, error=_err("invalid_args", msg))
+
+    if isinstance(args, VerifyCustomerArgs) and ctx.customer_text is not None:
+        missing = missing_credentials(args.email, args.pin, session_text=ctx.customer_text)
+        if missing:  # the model invented or reused a credential: reject WITHOUT using a PIN attempt
+            return done(
+                False,
+                error=_err(
+                    "credentials_not_provided",
+                    f"The customer has not provided their {' and '.join(missing)} "
+                    "in this conversation. Ask for it; never guess credentials.",
+                ),
+                data={"missing": missing},
+            )
 
     key = idempotency_key(ctx.session_id, name, args) if spec.writes else ""
     if name == "issue_refund":

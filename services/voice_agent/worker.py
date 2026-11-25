@@ -44,6 +44,8 @@ EVENTS_TOPIC = "agent-events"
 MAX_SESSION_S = 300  # spec: 5 voice minutes per session (cost + free-tier minutes)
 AWAY_HANGUP_S = 45  # after the 15 s "away" nudge → 60 s of silence in total
 
+STT_KEYTERMS = ["Nimbus", "Nimbus Workspace", "example.com", "PIN", "ORD", "refund", "SSO", "Okta"]
+
 GREETING = "Hi, this is Nimbus support. How can I help you today?"
 WELCOME_BACK = "I'm here, picking up where we left off. What can I do for you?"
 NUDGE = "Are you still there? I can help with billing, refunds, or account questions."
@@ -117,7 +119,9 @@ def build_session(proc: JobProcess) -> AgentSession[Any]:
         vad=proc.userdata["vad"],
         # smart_format: spoken emails/numbers arrive formatted ("two two two two" → 2222, "pro dot priya at
         # example dot com" → pro.priya@example.com), which makes voice verification reliable. Keys from env.
-        stt=deepgram.STT(model="nova-3", language="en-US", smart_format=True),
+        # keyterm prompting (Nova-3): bias recognition toward our vocabulary, so "example dot com" isn't
+        # heard as "directexample dot com" and order IDs/PINs come through cleanly.
+        stt=deepgram.STT(model="nova-3", language="en-US", smart_format=True, keyterm=STT_KEYTERMS),
         # Placeholder: LiveKit only runs the reply pipeline when an LLM object is present. It is never
         # called; SupportAgent.llm_node replaces it with our orchestrator.
         llm=lk_openai.LLM(model=s.llm_model),

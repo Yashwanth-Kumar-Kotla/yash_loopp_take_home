@@ -41,7 +41,24 @@ VERIFY_FOR_ACCOUNT_TEXT = (
     "support PIN."
 )
 VERIFY_FOR_ACCOUNT_VOICE = (
-    "I can check that once I've verified you. What's your account email and support PIN?"
+    "I can check that once I've verified you. Please say your account email and four-digit PIN together."
+)
+
+MISSING_CREDENTIALS_TEXT = (
+    "To verify you I need your {what} as well. Please send your account email and 4-digit support PIN "
+    "together in one message."
+)
+MISSING_CREDENTIALS_VOICE = (
+    "I didn't get your {what}. Please say your account email and four-digit PIN together."
+)
+
+VERIFY_FAILED_TEXT = (
+    "That email and PIN didn't match our records ({left} attempt(s) left). Please check them and send your "
+    "account email and 4-digit support PIN together in one message."
+)
+VERIFY_FAILED_VOICE = (
+    "That email and PIN didn't match, {left} attempts left. Please say your account email and four-digit PIN "
+    "together."
 )
 
 IDENTITY_LOCKED_TEXT = (
@@ -83,7 +100,8 @@ Rules:
 1. Verification only when needed. General questions about policies, plans, billing rules, troubleshooting \
 and how-to are answered WITHOUT verification: call search_policies directly. Call verify_customer (email + \
 4-digit support PIN) only when you need this customer's own data (their orders, contract, account) or before \
-any action (refund, account change). If the customer has ALREADY given their email and PIN, call \
+any action (refund, account change). Use ONLY the email and PIN the customer actually gave; never guess an \
+email from a name. If the customer has ALREADY given their email and PIN, call \
 verify_customer first anyway: it unlocks the policies for their plan (e.g. Enterprise-only SSO docs). Never \
 reveal account data before verification succeeds.
 2. Only state policy facts that appear in search_policies results in this conversation. Never invent \
@@ -113,7 +131,10 @@ get_account_overview and need no citation; never write placeholder text about mi
 
 VOICE_RULES = """Formatting (voice): this is spoken aloud. At most two short sentences per reply. No \
 markdown, lists, URLs or citation tags. Say amounts naturally ("seventy-nine dollars"). Spell order IDs \
-like "O R D eleven eighty-two"."""
+like "O R D eleven eighty-two".
+Speech recognition often mishears emails. Before calling verify_customer, read back the email you heard \
+("I heard pro dot priya at example dot com, is that right?") and verify only after the customer confirms. \
+Never guess an email from a name; ask for it."""
 
 
 def system_prompt(mode: str) -> str:

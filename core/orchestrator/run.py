@@ -195,6 +195,8 @@ class _Turn:
         self.account_checked = False
         self.force_tool: str | None = None
         self.identity_locked = False
+        self.missing_creds: list[str] = []  # verification refused: the customer hasn't given these yet
+        self.verify_failed_left: int | None = None  # verification attempted and didn't match
         self.ticket_id: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -457,10 +459,7 @@ class _Turn:
                 if self.facts.verified_customer_id:
                     self.force_tool = "get_account_overview"
                     continue
-                voice = self.mode == "voice"
-                async for ev in self._say(
-                    prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT
-                ):
+                async for ev in self._say(self._verify_copy()):
                     yield ev
                 return
 
@@ -509,7 +508,9 @@ class _Turn:
 
     def _tool_ctx(self, confirmed: bool) -> ToolContext:
         recent = [{"role": m.role, "content": m.content} for m in self.history if m.content][-6:]
+        said = "\n".join(m.content for m in self.history if m.role == "user")
         return ToolContext(
+            customer_text=said,  # credential provenance: verify only with what the customer actually said
             pool=self.d.pool,
             facts=self.facts,
             rules=self.d.rules,
@@ -584,6 +585,13 @@ class _Turn:
             self.account_checked = True
         if code == "identity_locked":
             self.identity_locked = True
+        if code == "credentials_not_provided" and result.data:
+            self.missing_creds = list(result.data.get("missing", []))
+        elif code == "verification_failed":
+            self.missing_creds = []
+            self.verify_failed_left = max(0, 3 - self.facts.pin_attempts)
+        elif name == "verify_customer" and result.ok:
+            self.missing_creds, self.verify_failed_left = [], None
         if name == "search_policies" and result.ok and result.data:
             self.searched = True
             band, conf = result.data["band"], float(result.data["confidence"])
@@ -645,6 +653,18 @@ class _Turn:
         for m in self.history:
             if m.role == "user" and pin in m.content:
                 m.content = word.sub("****", m.content)
+
+    def _verify_copy(self) -> str:
+        """Say exactly why we can't answer yet: missing credential, failed match, or not verified."""
+        voice = self.mode == "voice"
+        if self.missing_creds:
+            what = " and ".join(self.missing_creds)
+            tpl = prompts.MISSING_CREDENTIALS_VOICE if voice else prompts.MISSING_CREDENTIALS_TEXT
+            return tpl.format(what=what)
+        if self.verify_failed_left is not None:
+            tpl = prompts.VERIFY_FAILED_VOICE if voice else prompts.VERIFY_FAILED_TEXT
+            return tpl.format(left=self.verify_failed_left)
+        return prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT
 
     def _escalation_summary(self) -> str:
         return f"Customer asked: {self.text}"[:600]

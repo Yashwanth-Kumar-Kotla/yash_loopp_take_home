@@ -169,3 +169,45 @@ def _check_field(args: UpdateAccountFieldArgs) -> GateResult:
     if not valid:
         return _deny("invalid_value", f"'{args.value}' is not a valid {args.field}.")
     return ALLOW
+
+
+# ---------------------------------------------------------------- credential provenance
+
+_DIGIT_WORDS = {
+    "zero": "0",
+    "oh": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+}
+_DIGIT_WORD_RE = re.compile(r"\b(" + "|".join(_DIGIT_WORDS) + r")\b", re.I)
+
+
+def _spoken_to_written(text: str) -> str:
+    """Normalise how people SAY credentials: "pro dot priya at example dot com" → "pro.priya@example.com",
+    "two two two two" / "2 2 2 2" → "2222"."""
+    t = _DIGIT_WORD_RE.sub(lambda m: _DIGIT_WORDS[m.group(1).lower()], text)
+    t = re.sub(r"(?<=\d)[\s,.-]+(?=\d)", "", t)
+    t = re.sub(r"\s+dot\s+", ".", t, flags=re.I)
+    t = re.sub(r"\s+at\s+", "@", t, flags=re.I)
+    return t.lower()
+
+
+def missing_credentials(email: str, pin: str, *, session_text: str) -> list[str]:
+    """Which credentials the CUSTOMER did not actually provide. Both must appear in what the customer said
+    in this conversation. Used PINs are scrubbed to **** after every attempt, so an old PIN can't be
+    replayed, while "email + PIN → agent reads the email back → yes" still works.
+    Stops the model from inventing an email from a name, or guessing a PIN."""
+    missing = []
+    said = session_text.lower() + "\n" + _spoken_to_written(session_text)
+    if email.strip().lower() not in said:
+        missing.append("email")
+    if not re.search(rf"(?<!\d){re.escape(pin)}(?!\d)", said):
+        missing.append("PIN")
+    return missing
