@@ -14,7 +14,6 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -44,7 +43,6 @@ class Span(BaseModel):
 
 
 SpanSink = Callable[[Span], Awaitable[None]]
-_current: ContextVar[str | None] = ContextVar("current_span", default=None)
 
 
 class Tracer:
@@ -52,19 +50,23 @@ class Tracer:
         self.session_id = session_id
         self.trace_id = trace_id
         self.sinks: list[SpanSink] = sinks if sinks is not None else []
+        # Parent tracking with a plain per-tracer stack, not a ContextVar: spans opened inside async
+        # generators are closed during aclose() (voice barge-in), where ContextVar.reset() fails with
+        # "token created in a different Context". One tracer = one turn, whose spans nest sequentially.
+        self._stack: list[str] = []
 
     @asynccontextmanager
     async def span(self, kind: SpanKind, name: str, **attrs: Any) -> AsyncIterator[Span]:
         s = Span(
             trace_id=self.trace_id,
             session_id=self.session_id,
-            parent_id=_current.get(),
+            parent_id=self._stack[-1] if self._stack else None,
             kind=kind,
             name=name,
             started_at=datetime.now(UTC),
             attrs=dict(attrs),
         )
-        token = _current.set(s.id)
+        self._stack.append(s.id)
         t0 = time.perf_counter()
         try:
             yield s
@@ -72,7 +74,8 @@ class Tracer:
             s.attrs["error"] = f"{type(e).__name__}: {e}"
             raise
         finally:
-            _current.reset(token)
+            if s.id in self._stack:
+                self._stack.remove(s.id)
             s.duration_ms = (time.perf_counter() - t0) * 1000
             await self.emit(s)
 
@@ -90,7 +93,7 @@ class Tracer:
         s = Span(
             trace_id=self.trace_id,
             session_id=self.session_id,
-            parent_id=_current.get(),
+            parent_id=self._stack[-1] if self._stack else None,
             kind=kind,
             name=name,
             started_at=end - timedelta(milliseconds=duration_ms),

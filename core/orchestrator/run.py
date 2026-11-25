@@ -17,6 +17,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -123,8 +124,11 @@ class TurnContext:
 
 
 async def run_turn(ctx: TurnContext, user_text: str) -> AsyncIterator[AgentEvent]:
-    async for event in _Turn(ctx, user_text).run():
-        yield event
+    # aclosing: when the caller closes us (voice barge-in, client gone), close the inner generator NOW,
+    # so its cleanup (persisting facts, closing spans) runs immediately instead of at garbage collection.
+    async with aclosing(_Turn(ctx, user_text).run()) as events:
+        async for event in events:
+            yield event
 
 
 _END = object()
@@ -198,17 +202,35 @@ class _Turn:
         self.history = list(conv.messages)
         await self._persist(StoredMessage(role="user", mode=self.mode, content=self.text))
 
-        async with self.tracer.span("turn", "turn", mode=self.mode, preemptive=self.ctx.preemptive):
-            if await store.tokens_used(self.ctx.session_id) > TOKEN_BUDGET:
-                yield self._error("budget", retryable=False)
-            else:
-                async for ev in self._route():
-                    yield ev
-                    for s in self._drain_spans():
-                        yield s
-        for s in self._drain_spans():
-            yield s
-        yield await self._finalize()
+        completed = False
+        try:
+            async with self.tracer.span("turn", "turn", mode=self.mode, preemptive=self.ctx.preemptive):
+                if await store.tokens_used(self.ctx.session_id) > TOKEN_BUDGET:
+                    yield self._error("budget", retryable=False)
+                else:
+                    async with aclosing(self._route()) as routed:
+                        async for ev in routed:
+                            yield ev
+                            for s in self._drain_spans():
+                                yield s
+            for s in self._drain_spans():
+                yield s
+            completed = True
+            yield await self._finalize()
+        finally:
+            if not completed:
+                # Cancelled mid-turn (voice barge-in, or the chat client went away). Keep what already
+                # happened: verification, pending confirmations and consumed chaos flags. Shielded so a
+                # second cancellation can't interrupt the save.
+                await asyncio.shield(self._save_interrupted())
+
+    async def _save_interrupted(self) -> None:
+        store, sid = self.d.store, self.ctx.session_id
+        await store.save_facts(sid, self.facts)
+        await store.clear_chaos_flags(sid, self.chaos.consumed)
+        await store.finish_turn(
+            self.ctx.turn_id, {"text": self.final_text, "interrupted": True}, status="interrupted"
+        )
 
     async def _finalize(self) -> TurnEndEvent:
         store, sid = self.d.store, self.ctx.session_id

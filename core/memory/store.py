@@ -204,7 +204,8 @@ class MemoryStore:
             await self.pool.execute(
                 """UPDATE sessions SET state = jsonb_set(state, ARRAY['chaos', $2::text], 'false'::jsonb)
                    WHERE id = $1::uuid AND state ? 'chaos'""",
-                session_id, flag,
+                session_id,
+                flag,
             )
 
     async def set_mode(self, session_id: str, mode: Mode) -> None:

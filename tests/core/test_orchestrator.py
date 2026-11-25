@@ -666,3 +666,41 @@ def test_citation_tags_match_the_text() -> None:
         ("c1", "data-privacy#exporting-data"),
         ("c4", "cancellation#after"),
     ]
+
+
+# ---------------------------------------------------------------- voice barge-in: cancelled turns
+
+
+async def test_interrupted_turn_still_persists_facts(pool: asyncpg.Pool) -> None:
+    """Voice barge-in cancels the reply mid-turn. What already happened (verification) must be kept."""
+    llm = FakeLLM([VERIFY, "You're verified, Priya. Your plan includes many great features and..."])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    tid = str(uuid.uuid4())
+    gen = run_turn(
+        TurnContext(session_id=sid, turn_id=tid, mode="voice", preemptive=False, deps=deps),
+        "pro.priya@example.com 2222",
+    )
+    async for ev in gen:
+        if ev.type == "token":
+            break  # the customer starts talking over the agent
+    await gen.aclose()
+    ctx = await deps.store.load(sid)
+    assert ctx.facts.verified_customer_id == "CUS-002"
+    status = await pool.fetchval("SELECT status FROM turns WHERE turn_id = $1::uuid", tid)
+    assert status in (None, "interrupted")  # never left as a phantom 'running' turn if it was registered
+
+
+async def test_interrupted_turn_records_interrupted_status(pool: asyncpg.Pool) -> None:
+    deps = make_deps(pool, FakeLLM(["A long answer about refunds that keeps going and going."]))
+    sid = await deps.store.create_session()
+    tid = str(uuid.uuid4())
+    await deps.store.begin_turn(tid, sid)
+    gen = run_turn(
+        TurnContext(session_id=sid, turn_id=tid, mode="voice", preemptive=False, deps=deps), "refunds?"
+    )
+    async for ev in gen:
+        if ev.type == "token":
+            break
+    await gen.aclose()
+    assert await pool.fetchval("SELECT status FROM turns WHERE turn_id = $1::uuid", tid) == "interrupted"

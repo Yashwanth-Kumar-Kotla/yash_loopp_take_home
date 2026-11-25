@@ -16,6 +16,9 @@ UPGRADES = [
     "ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_hash TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE spans ADD COLUMN IF NOT EXISTS seq BIGSERIAL",
     "CREATE INDEX IF NOT EXISTS spans_session_seq_idx ON spans (session_id, seq)",
+    "ALTER TABLE turns DROP CONSTRAINT IF EXISTS turns_status_check",
+    "ALTER TABLE turns ADD CONSTRAINT turns_status_check "
+    "CHECK (status IN ('running', 'done', 'failed', 'interrupted'))",
 ]
 
 

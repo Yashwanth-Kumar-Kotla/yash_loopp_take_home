@@ -101,7 +101,7 @@ CREATE INDEX messages_session_idx ON messages (session_id, id);
 CREATE TABLE turns (
   turn_id     UUID PRIMARY KEY,
   session_id  UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
-  status      TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done', 'failed')),
+  status      TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running', 'done', 'failed', 'interrupted')),
   outcome     JSONB,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
