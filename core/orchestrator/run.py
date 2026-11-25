@@ -16,7 +16,7 @@ import asyncio
 import json
 import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
@@ -123,7 +123,7 @@ class TurnContext:
     deps: Deps
 
 
-async def run_turn(ctx: TurnContext, user_text: str) -> AsyncIterator[AgentEvent]:
+async def run_turn(ctx: TurnContext, user_text: str) -> AsyncGenerator[AgentEvent, None]:
     # aclosing: when the caller closes us (voice barge-in, client gone), close the inner generator NOW,
     # so its cleanup (persisting facts, closing spans) runs immediately instead of at garbage collection.
     async with aclosing(_Turn(ctx, user_text).run()) as events:
@@ -194,7 +194,7 @@ class _Turn:
 
     # ------------------------------------------------------------------ lifecycle
 
-    async def run(self) -> AsyncIterator[AgentEvent]:
+    async def run(self) -> AsyncGenerator[AgentEvent, None]:
         store = self.d.store
         conv = await store.load(self.ctx.session_id)
         self.facts, self.chaos, self.summary = conv.facts, conv.chaos, conv.summary
@@ -269,7 +269,7 @@ class _Turn:
 
     # ------------------------------------------------------------------ routing (spec §6.4)
 
-    async def _route(self) -> AsyncIterator[AgentEvent]:
+    async def _route(self) -> AsyncGenerator[AgentEvent, None]:
         pending = self.facts.pending_confirmation
         if pending is not None and self.facts.turn_number - pending.proposed_turn_number > 1:
             # Stale: the conversation moved on since the proposal. A later "yes" must not execute it.
@@ -335,7 +335,7 @@ class _Turn:
 
     async def _loop(
         self, tools: list[dict[str, Any]] | None, prefetch: "_Prefetch | None" = None
-    ) -> AsyncIterator[AgentEvent]:
+    ) -> AsyncGenerator[AgentEvent, None]:
         for step in range(MAX_STEPS + 1):
             if step == MAX_STEPS:
                 yield self._error("budget", retryable=False)
@@ -406,7 +406,7 @@ class _Turn:
                 yield ev
             return
 
-    async def _finish_answer(self, text: str, *, streamed: bool) -> AsyncIterator[AgentEvent]:
+    async def _finish_answer(self, text: str, *, streamed: bool) -> AsyncGenerator[AgentEvent, None]:
         text = text.strip()
         if not streamed:  # verify band: G4 (citations) then G3 (grounding) before anything is shown
             yield StatusEvent(label="Verifying answer…")
@@ -460,7 +460,7 @@ class _Turn:
 
     async def _run_tool(
         self, name: str, args: dict[str, Any], call_id: str, *, confirmed: bool = False, preamble: str = ""
-    ) -> AsyncIterator[AgentEvent]:
+    ) -> AsyncGenerator[AgentEvent, None]:
         spec = REGISTRY.get(name)
         async with self.tracer.span("tool", name, args=args, confirmed=confirmed) as s:
             # Start the tool BEFORE announcing it. A write is tracked as background work and awaited through
@@ -546,7 +546,7 @@ class _Turn:
         if code == "locked_out" or (code == "verification_failed" and self.facts.pin_attempts >= 3):
             self.escalate_reason = "locked_out"
 
-    async def _escalate(self, reason: str, summary: str) -> AsyncIterator[AgentEvent]:
+    async def _escalate(self, reason: str, summary: str) -> AsyncGenerator[AgentEvent, None]:
         self.escalate_reason = None
         async for ev in self._run_tool(
             "create_escalation_ticket",
@@ -599,7 +599,7 @@ class _Turn:
             self.ttft_ms = int((time.perf_counter() - self.t0) * 1000)
         return TokenEvent(text=text)
 
-    async def _say(self, copy: str) -> AsyncIterator[AgentEvent]:
+    async def _say(self, copy: str) -> AsyncGenerator[AgentEvent, None]:
         yield self._token(copy)
         self.final_text = copy
         await self._persist(StoredMessage(role="assistant", mode=self.mode, content=copy))

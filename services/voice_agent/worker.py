@@ -1,22 +1,60 @@
-"""LiveKit Agents worker.
+"""LiveKit voice worker. LiveKit owns the audio pipeline (VAD, end of turn, STT, TTS, barge-in); every reply
+comes from OUR orchestrator through `SupportAgent.llm_node`. Chat and voice share one brain, one memory, one
+trace store.
 
-Walking-skeleton version (Task 2): an echo agent that repeats the user's words back.
-That proves VAD, STT, end of turn, TTS and barge-in end to end without an LLM.
-Task 15 replaces EchoAgent with SupportAgent, which is bridged to core.run_turn.
+    python -m services.voice_agent.worker dev     # local, hot reload
+    python -m services.voice_agent.worker start   # production
 """
 
+import asyncio
+import contextlib
+import json
+import logging
+import uuid
 from collections.abc import AsyncIterable
+from contextlib import aclosing
+from typing import Any
 
 from livekit import agents
 from livekit.agents import Agent, AgentServer, AgentSession, JobContext, JobProcess, ModelSettings, llm
 from livekit.plugins import cartesia, deepgram, silero
+from livekit.plugins import openai as lk_openai
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
+from core.config.settings import get_settings
+from core.memory.store import SessionBusy
+from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
+from core.pricing import Usage, cost_usd
+from core.tracing.tracer import Tracer, db_sink
+from services.voice_agent.bridge import events_to_speech, record_interruption
+from services.voice_agent.metrics import to_span
+
+log = logging.getLogger("voice")
 AGENT_NAME = "support-agent"
+EVENTS_TOPIC = "agent-events"
+MAX_SESSION_S = 300  # spec: 5 voice minutes per session (cost + free-tier minutes)
+AWAY_HANGUP_S = 45  # after the 15 s "away" nudge → 60 s of silence in total
+
+GREETING = "Hi, this is Nimbus support. How can I help you today?"
+WELCOME_BACK = "I'm here, picking up where we left off. What can I do for you?"
+NUDGE = "Are you still there? I can help with billing, refunds, or account questions."
+GOODBYE_IDLE = "I'll end the call for now. You can switch back to voice or keep chatting anytime."
+GOODBYE_LIMIT = "We've reached the voice time limit for this session. Let's continue in chat."
+
+_deps: Deps | None = None
+
+
+async def get_deps() -> Deps:
+    """One dependency graph (DB pool, model clients) per worker process, reused across calls."""
+    global _deps
+    if _deps is None:
+        from services.api.runtime import build_deps
+
+        _deps = await build_deps(get_settings())
+    return _deps
 
 
 def prewarm(proc: JobProcess) -> None:
-    # Load VAD weights once per process, not per call.
     proc.userdata["vad"] = silero.VAD.load(
         activation_threshold=0.5, min_speech_duration=0.1, min_silence_duration=0.35
     )
@@ -25,22 +63,52 @@ def prewarm(proc: JobProcess) -> None:
 server = AgentServer(setup_fnc=prewarm)
 
 
-class EchoAgent(Agent):
-    def __init__(self) -> None:
-        super().__init__(instructions="Repeat back what the user said.")
+class SupportAgent(Agent):
+    def __init__(self, deps: Deps, session_id: str, publish: Any) -> None:
+        # Instructions are unused: our orchestrator builds its own prompts. LiveKit requires the field.
+        super().__init__(instructions="Nimbus support agent (replies come from the orchestrator).")
+        self.deps, self.session_id, self.publish = deps, session_id, publish
+        self.current_turn_id: str | None = None
 
-    async def llm_node(  # type: ignore[override]
+    async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
     ) -> AsyncIterable[str]:
-        last = next((m for m in reversed(chat_ctx.items) if getattr(m, "role", None) == "user"), None)
-        text = last.text_content if last is not None and last.text_content else "I didn't catch that."
-        yield f"You said: {text}"
+        last = next(
+            (m for m in reversed(chat_ctx.items) if isinstance(m, llm.ChatMessage) and m.role == "user"), None
+        )
+        text = (last.text_content or "").strip() if last is not None else ""
+        if not text:
+            return
+        turn_id = str(uuid.uuid4())
+        self.current_turn_id = turn_id
+        store = self.deps.store
+        try:
+            async with store.turn_lock(self.session_id):
+                await store.begin_turn(turn_id, self.session_id)
+                ctx = TurnContext(
+                    session_id=self.session_id,
+                    turn_id=turn_id,
+                    mode="voice",
+                    preemptive=False,
+                    deps=self.deps,
+                )
+                speech = events_to_speech(run_turn(ctx, text), self.publish, turn_id=turn_id, user_text=text)
+                # aclosing: on barge-in LiveKit closes us; close the bridge (and run_turn) right away.
+                async with aclosing(speech) as pieces:  # type: ignore[type-var]
+                    async for piece in pieces:
+                        yield piece
+        except SessionBusy:
+            yield "One moment, I'm still finishing your previous request."
 
 
-def build_session(proc: JobProcess) -> AgentSession:
+def build_session(proc: JobProcess) -> AgentSession[Any]:
+    s = get_settings()
     return AgentSession(
         vad=proc.userdata["vad"],
-        stt=deepgram.STT(model="nova-3", language="en-US"),
+        stt=deepgram.STT(model="nova-3", language="en-US"),  # API keys are read from the environment
+        # Placeholder: LiveKit only runs the reply pipeline when an LLM object is present. It is never
+        # called; SupportAgent.llm_node replaces it with our orchestrator.
+        llm=lk_openai.LLM(model=s.llm_model),
         tts=cartesia.TTS(model="sonic-3"),
         turn_detection=MultilingualModel(),
         min_endpointing_delay=0.4,
@@ -48,16 +116,120 @@ def build_session(proc: JobProcess) -> AgentSession:
         allow_interruptions=True,
         min_interruption_duration=0.5,
         resume_false_interruption=True,
-        preemptive_generation=True,
+        false_interruption_timeout=1.0,
+        # Off on purpose: llm_node can't tell a speculative run from the real one, so a write could run
+        # speculatively. Costs ~0.2–0.4 s per turn (README trade-off).
+        preemptive_generation=False,
+        user_away_timeout=15.0,
     )
 
 
 @server.rtc_session(agent_name=AGENT_NAME)
 async def entrypoint(ctx: JobContext) -> None:
+    meta = json.loads(ctx.job.metadata or "{}")
+    session_id = meta.get("session_id")
+    deps = await get_deps()
+    if not session_id or not await deps.store.exists(session_id):
+        log.warning("voice job without a valid session_id: %r", meta)
+        return
+
+    async def publish(envelope: dict[str, Any]) -> None:
+        await ctx.room.local_participant.publish_data(
+            json.dumps(envelope, default=str).encode(), reliable=True, topic=EVENTS_TOPIC
+        )
+
+    agent = SupportAgent(deps, session_id, publish)
     session = build_session(ctx.proc)
-    await session.start(room=ctx.room, agent=EchoAgent())
-    await session.say("Hi! Echo test is live. Say something and I'll repeat it.")
+    tasks: set[asyncio.Task[Any]] = set()
+
+    def spawn(coro: Any) -> asyncio.Task[Any]:
+        t = asyncio.create_task(coro)
+        tasks.add(t)
+        t.add_done_callback(tasks.discard)
+        return t
+
+    async def end_call(message: str) -> None:
+        with contextlib.suppress(Exception):
+            await session.say(message, allow_interruptions=False)
+        await publish({"turn_id": None, "event": {"type": "voice_ended", "reason": message}})
+        ctx.shutdown(reason=message)
+
+    @session.on("metrics_collected")
+    def _on_metrics(ev: Any) -> None:
+        spec = to_span(ev.metrics)
+        if spec is None:
+            return
+        kind, name, ms, attrs = spec
+        usage = Usage(
+            model="", stt_seconds=attrs.get("stt_seconds", 0.0), tts_chars=attrs.get("characters", 0)
+        )
+        attrs["cost_usd"] = round(cost_usd(usage, deps.pricing), 6)
+        tracer = Tracer(session_id, agent.current_turn_id or f"voice-{session_id[:8]}", [db_sink(deps.pool)])
+        spawn(tracer.record_external(kind, name, duration_ms=ms, attrs=attrs))
+
+    @session.on("conversation_item_added")
+    def _on_item(ev: Any) -> None:
+        item = ev.item
+        tid = agent.current_turn_id
+        if getattr(item, "role", None) == "assistant" and getattr(item, "interrupted", False) and tid:
+            spoken = item.text_content or ""
+            spawn(record_interruption(deps.store, session_id, tid, spoken))
+            spawn(publish({"turn_id": tid, "event": {"type": "interrupted", "spoken": spoken}}))
+
+    away: dict[str, asyncio.Task[Any] | None] = {"timer": None}
+
+    @session.on("user_state_changed")
+    def _on_user_state(ev: Any) -> None:
+        if ev.new_state == "away":
+            spawn(session.say(NUDGE))
+
+            async def hang_up_later() -> None:
+                await asyncio.sleep(AWAY_HANGUP_S)
+                await end_call(GOODBYE_IDLE)
+
+            away["timer"] = spawn(hang_up_later())
+        elif away["timer"] is not None:
+            away["timer"].cancel()
+            away["timer"] = None
+
+    @session.on("error")
+    def _on_error(ev: Any) -> None:
+        if not getattr(ev.error, "recoverable", True):
+            log.error("voice pipeline failed: %s", ev.error)
+            spawn(
+                publish(
+                    {
+                        "turn_id": None,
+                        "event": {
+                            "type": "error",
+                            "kind": "upstream",
+                            "retryable": False,
+                            "user_message": "Voice unavailable — continuing in chat.",
+                        },
+                    }
+                )
+            )
+            ctx.shutdown(reason="voice pipeline error")
+
+    async def on_shutdown(reason: str = "") -> None:
+        await drain_background()  # shielded writes finish before the process moves on
+        with contextlib.suppress(Exception):
+            await deps.store.set_mode(session_id, "text")
+
+    ctx.add_shutdown_callback(on_shutdown)
+
+    await session.start(room=ctx.room, agent=agent)
+    await deps.store.set_mode(session_id, "voice")
+    history = await deps.store.all_messages(session_id)
+    await session.say(WELCOME_BACK if history else GREETING)
+
+    async def time_limit() -> None:
+        await asyncio.sleep(MAX_SESSION_S)
+        await end_call(GOODBYE_LIMIT)
+
+    spawn(time_limit())
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
     agents.cli.run_app(server)

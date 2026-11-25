@@ -1,0 +1,202 @@
+"""Voice bridge: AgentEvents → speakable text + data-channel envelopes, filler, barge-in bookkeeping.
+No LiveKit server needed: the bridge is plain asyncio around run_turn."""
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import asyncpg
+
+from core.orchestrator import prompts
+from core.orchestrator.events import AgentEvent, TokenEvent, ToolEndEvent, ToolStartEvent, TurnEndEvent
+from core.orchestrator.run import TurnContext, drain_background, run_turn
+from core.pricing import Usage
+from services.voice_agent.bridge import events_to_speech, record_interruption
+from tests.core.test_orchestrator import VERIFY, FakeLLM, make_deps
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.sent: list[dict[str, Any]] = []
+
+    async def __call__(self, envelope: dict[str, Any]) -> None:
+        self.sent.append(envelope)
+
+
+async def scripted(*items: AgentEvent | float) -> AsyncIterator[AgentEvent]:
+    for it in items:
+        if isinstance(it, float):
+            await asyncio.sleep(it)
+        else:
+            yield it
+
+
+END = TurnEndEvent(turn_id="t", text="", usage=Usage(model="m"), cost_usd=0, latency_ms=1, ttft_ms=1)
+
+
+async def collect(gen: AsyncIterator[str]) -> list[str]:
+    return [t async for t in gen]
+
+
+async def test_yields_only_tokens_and_publishes_all() -> None:
+    pub = Recorder()
+    out = await collect(
+        events_to_speech(
+            scripted(
+                ToolStartEvent(name="search_policies", label="Searching…"),
+                ToolEndEvent(name="search_policies", ok=True, duration_ms=5),
+                TokenEvent(text="Refunds "),
+                TokenEvent(text="take 5 days."),
+                END,
+            ),
+            pub,
+            turn_id="t",
+            user_text="how long?",
+            filler_after_s=10,
+        )
+    )
+    assert out == ["Refunds ", "take 5 days."]
+    kinds = [e["event"]["type"] for e in pub.sent]
+    assert kinds == ["turn_start", "tool_start", "tool_end", "token", "token", "turn_end"]
+    assert pub.sent[0]["event"]["text"] == "how long?"
+    assert all(e["turn_id"] == "t" for e in pub.sent)
+
+
+async def test_filler_after_threshold_when_tool_running() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(
+                ToolStartEvent(name="verify_customer", label="Verifying…"),
+                0.15,
+                ToolEndEvent(name="verify_customer", ok=True, duration_ms=150),
+                TokenEvent(text="Hi Priya."),
+                END,
+            ),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.05,
+        )
+    )
+    assert out == [prompts.FILLER["verify_customer"] + " ", "Hi Priya."]
+
+
+async def test_no_filler_when_token_fast() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(ToolStartEvent(name="verify_customer", label="Verifying…"), TokenEvent(text="Hi."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.2,
+        )
+    )
+    assert out == ["Hi."]
+
+
+async def test_filler_spoken_once_per_turn() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(
+                ToolStartEvent(name="verify_customer", label="V"),
+                0.12,
+                ToolEndEvent(name="verify_customer", ok=True, duration_ms=1),
+                ToolStartEvent(name="search_policies", label="S"),
+                0.12,
+                TokenEvent(text="Done."),
+                END,
+            ),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.05,
+        )
+    )
+    assert sum(1 for t in out if t.strip() in prompts.FILLER.values()) == 1
+
+
+async def test_interrupt_during_refund_commits_once(pool: asyncpg.Pool) -> None:
+    """Review Focus 2: the customer barges in right as the confirmed refund starts. It must commit exactly
+    once, and the history must show the agent's reply as interrupted."""
+    llm = FakeLLM(
+        [
+            VERIFY,
+            ("search_policies", {"query": "refund"}),
+            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
+            "Confirm?",
+            "Done, your refund of seventy-nine dollars is on its way to your card.",
+        ],
+        intents=["in_scope", "affirm"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    async for _ in run_turn(
+        TurnContext(session_id=sid, turn_id=str(uuid.uuid4()), mode="text", preemptive=False, deps=deps),
+        "pro.priya@example.com 2222 refund ORD-1182",
+    ):
+        pass
+
+    tid = str(uuid.uuid4())
+    pub = Recorder()
+    speech = events_to_speech(
+        run_turn(TurnContext(session_id=sid, turn_id=tid, mode="voice", preemptive=False, deps=deps), "yes"),
+        pub,
+        turn_id=tid,
+        user_text="yes",
+        filler_after_s=5,
+    )
+    spoken = ""
+    async for piece in speech:
+        spoken += piece
+        break  # barge-in after the first spoken words
+    await speech.aclose()
+    await drain_background()
+    await record_interruption(deps.store, sid, tid, spoken_text=spoken)
+
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 1
+    rows = await pool.fetch(
+        "SELECT content, interrupted FROM messages WHERE session_id = $1::uuid AND turn_id = $2::uuid "
+        "AND role = 'assistant' AND tool_name IS NULL",
+        sid,
+        tid,
+    )
+    assert len(rows) == 1 and rows[0]["interrupted"] and rows[0]["content"] == spoken.strip()
+    assert any(e["event"]["type"] == "tool_start" and e["event"]["name"] == "issue_refund" for e in pub.sent)
+
+
+async def test_record_interruption_inserts_when_reply_not_yet_saved(pool: asyncpg.Pool) -> None:
+    deps = make_deps(pool, FakeLLM([]))
+    sid = await deps.store.create_session()
+    tid = str(uuid.uuid4())
+    await record_interruption(deps.store, sid, tid, spoken_text="Your refund is")
+    msgs = await deps.store.all_messages(sid)
+    assert [(m.role, m.content, m.interrupted, m.mode) for m in msgs] == [
+        ("assistant", "Your refund is", True, "voice")
+    ]
+
+
+async def test_metrics_eou_to_span() -> None:
+    from livekit.agents.metrics import EOUMetrics, TTSMetrics
+
+    from services.voice_agent.metrics import to_span
+
+    eou = EOUMetrics(
+        timestamp=0, end_of_utterance_delay=0.42, transcription_delay=0.18, on_user_turn_completed_delay=0.0
+    )
+    kind, name, ms, attrs = to_span(eou)  # type: ignore[misc]
+    assert (kind, name, round(ms)) == ("eou", "end of turn", 420)
+    assert attrs["transcription_delay_ms"] == 180
+    tts = TTSMetrics(
+        label="cartesia",
+        request_id="r",
+        timestamp=0,
+        ttfb=0.11,
+        duration=0.9,
+        audio_duration=2.0,
+        characters_count=64,
+        cancelled=False,
+        streamed=True,
+    )
+    kind, name, ms, attrs = to_span(tts)  # type: ignore[misc]
+    assert kind == "tts" and attrs["ttfb_ms"] == 110 and attrs["characters"] == 64
