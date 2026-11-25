@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     llm_model: str = "gpt-5.4-mini"
     llm_fallback_model: str = "gpt-4.1-mini"
-    classifier_model: str = "gpt-5.4-nano"
+    classifier_model: str = "gpt-4.1-mini"
     embed_model: str = "text-embedding-3-small"
 
     deepgram_api_key: str = ""

@@ -30,6 +30,12 @@ HANDOFF_VOICE = "Let me get a human for this. I've opened ticket {ticket_id} and
 HUMAN_TEXT = "Of course. I've handed this to a human agent: ticket {ticket_id}. They'll follow up by email."
 HUMAN_VOICE = "Of course. I've opened ticket {ticket_id} and a human agent will follow up by email."
 
+VERIFY_FOR_PLAN_TEXT = (
+    "The answer depends on your plan. Please share your account email and 4-digit support PIN so I can check "
+    "the policy that applies to you."
+)
+VERIFY_FOR_PLAN_VOICE = "That depends on your plan. What's your account email and support PIN?"
+
 LOCKED_TEXT = (
     "For your security I can't try verification again in this conversation. I've opened ticket {ticket_id} "
     "so a human agent can verify you and help."
@@ -57,8 +63,10 @@ Scope: billing and refunds, plans and account settings, contract status, login/2
 errors, data export and privacy. Nothing else.
 
 Rules:
-1. Identity first. Before discussing or changing anything account-specific, call verify_customer with the \
-customer's email and 4-digit support PIN. Never reveal account data before verification succeeds.
+1. Verification only when needed. General questions about policies, plans, billing rules, troubleshooting \
+and how-to are answered WITHOUT verification: call search_policies directly. Call verify_customer (email + \
+4-digit support PIN) only when you need this customer's own data (their orders, contract, account) or before \
+any action (refund, account change). Never reveal account data before verification succeeds.
 2. Only state policy facts that appear in search_policies results in this conversation. Never invent \
 amounts, limits, dates or procedures. If the results don't cover the question, say so.
 3. For refunds: verify → get_account_overview → search_policies (refund policy) → propose the exact amount \

@@ -110,6 +110,7 @@ class Deps:
     classifier_model: str
     tracer_sinks: list[SpanSink] = field(default_factory=list)
     summarizer: Summarizer | None = None
+    parallel_g1: bool = True  # speculate the first model step while G1 classifies (latency, spec §8)
 
 
 @dataclass
@@ -124,6 +125,45 @@ class TurnContext:
 async def run_turn(ctx: TurnContext, user_text: str) -> AsyncIterator[AgentEvent]:
     async for event in _Turn(ctx, user_text).run():
         yield event
+
+
+_END = object()
+
+
+class _Prefetch:
+    """Speculative first model step: pulls the stream into a buffer while G1 runs. Nothing it produces
+    reaches the user, and no tool it asks for runs, until G1 has said the turn is in scope."""
+
+    def __init__(self, stream: AsyncIterator[Any]) -> None:
+        self._q: asyncio.Queue[Any] = asyncio.Queue()
+        self._task = asyncio.ensure_future(self._pump(stream))
+
+    async def _pump(self, stream: AsyncIterator[Any]) -> None:
+        try:
+            async for item in stream:
+                self._q.put_nowait(item)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as e:  # noqa: BLE001 - surfaced to the consumer in order
+            self._q.put_nowait(e)
+            return
+        self._q.put_nowait(_END)
+
+    async def __aiter__(self) -> AsyncIterator[Any]:
+        while True:
+            item = await self._q.get()
+            if item is _END:
+                return
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+    async def cancel(self) -> None:
+        self._task.cancel()
+        try:
+            await self._task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
 
 
 class _Turn:
@@ -145,6 +185,7 @@ class _Turn:
         self.searched = False
         self.needs_g3 = False
         self.escalate_reason: str | None = None
+        self.ask_verify = False
         self.ticket_id: str | None = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -214,6 +255,20 @@ class _Turn:
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )
+        # Latency: while G1 classifies, start the main model's first step speculatively. Skipped when an
+        # action awaits confirmation (the affirm/deny outcome must be in the model's context).
+        prefetch = (
+            _Prefetch(
+                self.d.llm.stream(
+                    self._messages(),
+                    openai_tools(),
+                    first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
+                    chaos=self.chaos,
+                )
+            )
+            if self.d.parallel_g1 and pending is None
+            else None
+        )
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
             intent, usage, timed_out = await classify_intent(
                 self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
@@ -222,6 +277,9 @@ class _Turn:
         if usage:
             self.usages.append(usage)
 
+        if prefetch is not None and intent not in ("in_scope", "affirm", "deny"):
+            await prefetch.cancel()  # decline / human / chitchat (chitchat re-runs without tools)
+            prefetch = None
         if intent in ("out_of_scope", "abusive"):
             yield GuardEvent(layer="G1", decision="decline", detail=intent)
             copy = {
@@ -248,12 +306,14 @@ class _Turn:
         elif pending is not None and intent == "deny":
             self.facts.pending_confirmation = None
 
-        async for ev in self._loop(tools=None if intent == "chitchat" else openai_tools()):
+        async for ev in self._loop(tools=None if intent == "chitchat" else openai_tools(), prefetch=prefetch):
             yield ev
 
     # ------------------------------------------------------------------ the bounded tool loop
 
-    async def _loop(self, tools: list[dict[str, Any]] | None) -> AsyncIterator[AgentEvent]:
+    async def _loop(
+        self, tools: list[dict[str, Any]] | None, prefetch: "_Prefetch | None" = None
+    ) -> AsyncIterator[AgentEvent]:
         for step in range(MAX_STEPS + 1):
             if step == MAX_STEPS:
                 yield self._error("budget", retryable=False)
@@ -265,12 +325,17 @@ class _Turn:
             text, call_id, call_name, call_args = "", None, None, ""
             async with self.tracer.span("llm", f"llm step {step + 1}", model=self.d.llm.model) as s:
                 try:
-                    async for delta in self.d.llm.stream(
-                        self._messages(),
-                        tools,
-                        first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
-                        chaos=self.chaos,
-                    ):
+                    source = (
+                        prefetch
+                        if step == 0 and prefetch is not None
+                        else self.d.llm.stream(
+                            self._messages(),
+                            tools,
+                            first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
+                            chaos=self.chaos,
+                        )
+                    )
+                    async for delta in source:
                         if isinstance(delta, TextDelta):
                             text += delta.text
                             if not buffer:
@@ -302,6 +367,15 @@ class _Turn:
                     yield ev
                 if self.escalate_reason:
                     async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
+                        yield ev
+                    return
+                if self.ask_verify:
+                    copy = (
+                        prompts.VERIFY_FOR_PLAN_VOICE
+                        if self.mode == "voice"
+                        else prompts.VERIFY_FOR_PLAN_TEXT
+                    )
+                    async for ev in self._say(copy):
                         yield ev
                     return
                 continue
@@ -426,7 +500,9 @@ class _Turn:
             self.last_chunks = result.data["chunks"]
             self.cite_map = {c["cite"]: c["id"] for c in self.last_chunks}
             yield GuardEvent(layer="G2", decision=band, score=conf)
-            if band == "escalate":
+            if band == "escalate" and not self.facts.verified_customer_id:
+                self.ask_verify = True  # they only saw public docs; their plan's docs may answer it
+            elif band == "escalate":
                 self.escalate_reason = "low_confidence"
             elif band == "verify":
                 self.needs_g3 = True
