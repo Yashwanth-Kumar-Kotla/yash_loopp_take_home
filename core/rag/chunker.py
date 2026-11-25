@@ -43,6 +43,7 @@ class SourceDoc(BaseModel):
 class Chunk(BaseModel):
     doc_slug: str
     ordinal: int
+    anchor: str  # stable, derived from the heading path (fix #5), e.g. "enterprise-plan/seats~1"
     heading_path: str
     content: str
     embed_text: str
@@ -51,7 +52,26 @@ class Chunk(BaseModel):
 
     @property
     def id(self) -> str:
-        return f"{self.doc_slug}#{self.ordinal}"
+        return f"{self.doc_slug}#{self.anchor}"
+
+
+_SLUG = re.compile(r"[^a-z0-9]+")
+
+
+def _slug(text: str) -> str:
+    return _SLUG.sub("-", text.lower()).strip("-") or "section"
+
+
+def _anchor(path: list[str], part: int, taken: set[str]) -> str:
+    """Stable chunk anchor: heading path below the title, plus "~n" for the n-th split part of a section.
+    Editing or adding OTHER sections never changes it, so citations in old conversations stay valid."""
+    base = "/".join(_slug(p) for p in path[1:]) or "intro"
+    anchor = base if part == 0 else f"{base}~{part}"
+    candidate, n = anchor, 2
+    while candidate in taken:  # duplicate headings in one document
+        candidate, n = f"{anchor}-{n}", n + 1
+    taken.add(candidate)
+    return candidate
 
 
 def parse_doc(path: Path | str) -> SourceDoc:
@@ -202,6 +222,7 @@ def _join(units: list[_Block]) -> str:
 
 def chunk_markdown(doc: SourceDoc, max_tokens: int = 450, overlap: float = 0.15) -> list[Chunk]:
     chunks: list[Chunk] = []
+    taken: set[str] = set()
     for section in _sections(doc):
         heading_path = " > ".join(section.path)
         whole = "\n\n".join(b.text for b in section.blocks)
@@ -210,11 +231,12 @@ def chunk_markdown(doc: SourceDoc, max_tokens: int = 450, overlap: float = 0.15)
             if count_tokens(whole) <= max_tokens
             else _pack(_units(section.blocks, max_tokens), max_tokens, overlap)
         )
-        for piece in pieces:
+        for part, piece in enumerate(pieces):
             chunks.append(
                 Chunk(
                     doc_slug=doc.slug,
                     ordinal=len(chunks),
+                    anchor=_anchor(section.path, part, taken),
                     heading_path=heading_path,
                     content=piece,
                     embed_text=f"{heading_path}\n\n{piece}",

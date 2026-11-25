@@ -83,3 +83,30 @@ def test_intro_before_first_heading_kept() -> None:
     chunks = chunk_markdown(doc("This policy covers refunds.\n\n## Pro\n\nPro text.\n"))
     assert chunks[0].heading_path == "Refund Policy"
     assert "This policy covers refunds." in chunks[0].content
+
+
+def test_chunk_ids_stable_when_other_sections_change() -> None:
+    """Fix #5: adding a section must not renumber the others (old citations must keep pointing right)."""
+    before = chunk_markdown(doc("## Pro Plan\n\nPro text.\n\n## Enterprise Plan\n\nEnt text.\n"))
+    after = chunk_markdown(
+        doc("## New Intro\n\nHello.\n\n## Pro Plan\n\nPro text.\n\n## Enterprise Plan\n\nEnt text.\n")
+    )
+    ids_before = {c.heading_path: c.id for c in before}
+    ids_after = {c.heading_path: c.id for c in after}
+    for path, cid in ids_before.items():
+        assert ids_after[path] == cid
+
+
+def test_chunk_ids_readable_and_unique() -> None:
+    body = f"## Pro Plan\n\n{sentences(200)}\n\n## Enterprise Plan\n\n### Seats\n\nSeat text.\n"
+    chunks = chunk_markdown(doc(body))
+    ids = [c.id for c in chunks]
+    assert len(ids) == len(set(ids))
+    assert ids[0] == "refunds#pro-plan"
+    assert ids[1] == "refunds#pro-plan~1"
+    assert "refunds#enterprise-plan/seats" in ids
+
+
+def test_duplicate_headings_get_unique_ids() -> None:
+    chunks = chunk_markdown(doc("## FAQ\n\nOne.\n\n## FAQ\n\nTwo.\n"))
+    assert len({c.id for c in chunks}) == 2
