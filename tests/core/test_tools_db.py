@@ -167,3 +167,55 @@ async def test_unverified_writes_blocked(pool: asyncpg.Pool, tool: str) -> None:
     )
     r = await execute(tool, args, ctx)
     assert r.error and r.error.code == "not_verified"
+
+
+async def test_concurrent_different_refunds_cannot_exceed_limits(
+    pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix #4: two different refunds racing on one order ($60 + $50 > $79 refundable, and Pro allows
+    1 refund per 30 days). Without a row lock both pass the gate before either inserts."""
+    import asyncio
+
+    base = await make_ctx(pool, confirmed=True)
+    await verify_priya(base)
+    await execute("search_policies", {"query": "refund policy"}, base)
+
+    def clone() -> ToolContext:
+        return ToolContext(
+            pool=pool,
+            facts=base.facts.model_copy(deep=True),
+            rules=RULES,
+            session_id=base.session_id,
+            turn_id=str(uuid.uuid4()),
+            preemptive=False,
+            confirmed=True,
+            chaos=ChaosFlags(),
+            retriever=base.retriever,
+        )
+
+    # Force the worst interleaving: each request waits after reading the account until the other has
+    # read it too. If reads can overlap, both see "$79 refundable, 0 refunds this month".
+    from core.tools import impl
+
+    real_load = impl.load_account
+    barrier = asyncio.Barrier(2)
+
+    async def slow_load(conn, customer_id):  # type: ignore[no-untyped-def]
+        acct = await real_load(conn, customer_id)
+        try:
+            await asyncio.wait_for(barrier.wait(), timeout=0.5)
+        except TimeoutError:
+            pass  # the lock serialized us: the other request can't reach this point until we finish
+        return acct
+
+    monkeypatch.setattr(impl, "load_account", slow_load)
+    results = await asyncio.gather(
+        *[
+            execute("issue_refund", {"order_id": "ORD-1182", "amount": amt, "reason": "race"}, clone())
+            for amt in ("60", "50")
+        ]
+    )
+    assert sum(r.ok for r in results) == 1
+    loser = next(r for r in results if not r.ok)
+    assert loser.error and loser.error.code in ("over_cap", "refund_frequency")
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 1

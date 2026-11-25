@@ -25,7 +25,7 @@ class VerificationFailed(Exception):
     pass
 
 
-async def load_account(pool: asyncpg.Pool, customer_id: str) -> AccountSnapshot | None:
+async def load_account(pool: asyncpg.Pool | asyncpg.Connection, customer_id: str) -> AccountSnapshot | None:
     c = await pool.fetchrow(
         "SELECT id, tier::text, contract_status::text FROM customers WHERE id = $1", customer_id
     )
@@ -142,9 +142,11 @@ async def find_refund(ctx: "ToolContext", key: str) -> dict[str, Any] | None:
     }
 
 
-async def issue_refund(ctx: "ToolContext", args: IssueRefundArgs, key: str) -> dict[str, Any]:
+async def issue_refund(
+    ctx: "ToolContext", args: IssueRefundArgs, key: str, db: asyncpg.Pool | asyncpg.Connection
+) -> dict[str, Any]:
     cents = to_cents(args.amount)
-    rid = await ctx.pool.fetchval(
+    rid = await db.fetchval(
         """INSERT INTO refunds (order_id, amount_cents, reason, idempotency_key)
            SELECT o.id, $2, $3, $4 FROM orders o WHERE lower(o.id) = lower($1)
            ON CONFLICT (idempotency_key) DO NOTHING RETURNING id""",

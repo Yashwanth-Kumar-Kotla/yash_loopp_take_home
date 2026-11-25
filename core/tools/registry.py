@@ -166,9 +166,40 @@ async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> Tool
             ctx.facts.pending_confirmation = None
             return done(True, data=existing)
 
+    cid = ctx.facts.verified_customer_id
+    if name == "issue_refund" and cid:
+        # Fix #4: lock the customer row, then read → gate → insert in ONE transaction. A concurrent refund
+        # for the same customer waits here and then sees the updated account (no double-spend of the cap,
+        # the refundable remainder or the monthly limit).
+        try:
+            async with ctx.pool.acquire() as conn, conn.transaction():
+                await conn.execute("SELECT 1 FROM customers WHERE id = $1 FOR UPDATE", cid)
+                result = await _gate_and_run(name, spec, args, key, ctx, done, conn)
+                if not result.ok and result.error and result.error.code == "tool_failure":
+                    raise _Rollback(result)
+                return result
+        except _Rollback as rb:
+            return rb.result
+    return await _gate_and_run(name, spec, args, key, ctx, done, ctx.pool)
+
+
+class _Rollback(Exception):
+    def __init__(self, result: ToolResult) -> None:
+        self.result = result
+
+
+async def _gate_and_run(
+    name: str,
+    spec: ToolSpec,
+    args: BaseModel,
+    key: str,
+    ctx: ToolContext,
+    done: Callable[..., ToolResult],
+    db: asyncpg.Pool | asyncpg.Connection,
+) -> ToolResult:
     account = None
     if name == "issue_refund" and ctx.facts.verified_customer_id:
-        account = await impl.load_account(ctx.pool, ctx.facts.verified_customer_id)
+        account = await impl.load_account(db, ctx.facts.verified_customer_id)
 
     g = check(
         name, args, ctx.facts, ctx.rules, preemptive=ctx.preemptive, confirmed=ctx.confirmed, account=account
@@ -195,7 +226,7 @@ async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> Tool
         try:
             if ctx.chaos.consume("fail_next_tool"):
                 raise TransientToolError("Injected failure (demo chaos).")
-            call = spec.fn(ctx, args, key) if name == "issue_refund" else spec.fn(ctx, args)
+            call = spec.fn(ctx, args, key, db) if name == "issue_refund" else spec.fn(ctx, args)
             data = await asyncio.wait_for(call, timeout=ctx.timeout_s)
         except impl.VerificationFailed as e:
             return done(False, error=_err("verification_failed", str(e)), attempts=attempt)
