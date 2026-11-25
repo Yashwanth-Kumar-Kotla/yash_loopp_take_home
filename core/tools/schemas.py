@@ -67,6 +67,7 @@ class PendingAction(BaseModel):
     args: dict[str, Any]
     idempotency_key: str
     proposed_turn_id: str
+    proposed_turn_number: int = 0  # a proposal is valid only on the very next turn
     summary: str = ""
 
 
@@ -80,6 +81,7 @@ class SessionFacts(BaseModel):
     pending_confirmation: PendingAction | None = None
     escalated: bool = False
     ticket_id: str | None = None
+    turn_number: int = 0  # incremented at the start of every turn
 
 
 # ---------- account snapshot (loaded from DB, consumed by the gate) ----------

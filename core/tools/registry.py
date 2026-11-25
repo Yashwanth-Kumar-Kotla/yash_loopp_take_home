@@ -212,6 +212,7 @@ async def _gate_and_run(
                 args=args.model_dump(mode="json"),
                 idempotency_key=key,
                 proposed_turn_id=ctx.turn_id,
+                proposed_turn_number=ctx.facts.turn_number,
                 summary=_describe(name, args),
             )
             return done(

@@ -172,6 +172,18 @@ class MemoryStore:
             spoken_text,
         )
 
+    async def mask_in_turn(self, session_id: str, turn_id: str, secret: str) -> None:
+        """Replace a used secret (the support PIN) in this turn's user messages with ****."""
+        if not secret.isdigit():
+            return
+        await self.pool.execute(
+            r"""UPDATE messages SET content = regexp_replace(content, '\m' || $3 || '\M', '****', 'g')
+               WHERE session_id = $1::uuid AND turn_id = $2::uuid AND role = 'user'""",
+            session_id,
+            turn_id,
+            secret,
+        )
+
     async def _set_state_key(self, session_id: str, key: str, value: dict[str, Any]) -> None:
         await self.pool.execute(
             "UPDATE sessions SET state = jsonb_set(state, ARRAY[$2::text], $3::jsonb) WHERE id = $1::uuid",

@@ -452,3 +452,89 @@ async def test_system_prompt_mode_variant(pool: asyncpg.Pool, mode: str) -> None
     system = llm.messages_seen[0][0]["content"]
     assert system.startswith(prompts.SYSTEM_BASE)
     assert (prompts.VOICE_RULES in system) is (mode == "voice")
+
+
+# ---------------------------------------------------------------- hardening (post-Task 12 review)
+
+
+async def test_stale_confirmation_does_not_fire(pool: asyncpg.Pool) -> None:
+    """A proposal is only valid on the very next turn. A later, unrelated "yes" must not execute it."""
+    llm = FakeLLM(
+        [
+            VERIFY,
+            ("search_policies", {"query": "refund"}),
+            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
+            "Refund $79 on ORD-1182 [c1]? Say yes to confirm.",
+            "The refund window on Pro is 30 days [c1]. Anything else?",
+            "Great, glad I could help!",
+        ],
+        intents=["in_scope", "in_scope", "affirm"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222 refund ORD-1182")
+    await turn(deps, sid, "wait, what's the refund window?")
+    ev = await turn(deps, sid, "yes")
+    assert [e.name for e in of(ev, "tool_start")] == []
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
+    assert (await deps.store.load(sid)).facts.pending_confirmation is None
+
+
+async def test_confirmation_on_next_turn_still_works_after_expiry_rule(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(
+        [
+            VERIFY,
+            ("search_policies", {"query": "refund"}),
+            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
+            "Confirm?",
+            "Done.",
+        ],
+        intents=["in_scope", "affirm"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com 2222 refund ORD-1182")
+    await turn(deps, sid, "yes")
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 1
+
+
+async def test_pin_not_stored_in_history(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "You're verified, Priya.", "Your plan is Pro."])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com and my code is 2222")
+    rows = await pool.fetch(
+        "SELECT content, tool_args::text AS a FROM messages WHERE session_id = $1::uuid", sid
+    )
+    assert all("2222" not in (r["content"] or "") and "2222" not in (r["a"] or "") for r in rows)
+    await turn(deps, sid, "what's my plan?")
+    assert "2222" not in json.dumps(llm.messages_seen[-1])
+
+
+async def test_failed_pin_attempt_is_also_masked(pool: asyncpg.Pool) -> None:
+    bad = ("verify_customer", {"email": "pro.priya@example.com", "pin": "9876"})
+    deps = make_deps(pool, FakeLLM([bad, "That didn't match."]))
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com pin 9876")
+    rows = await pool.fetch(
+        "SELECT content, tool_args::text AS a FROM messages WHERE session_id = $1::uuid", sid
+    )
+    assert all("9876" not in (r["content"] or "") and "9876" not in (r["a"] or "") for r in rows)
+
+
+async def test_background_summary_is_tracked_and_completes(pool: asyncpg.Pool) -> None:
+    from core.orchestrator.run import background_tasks, drain_background
+
+    class Summ:
+        async def summarize(self, previous: str, transcript: str) -> str:
+            return "Priya asked about refunds."
+
+    deps = make_deps(pool, FakeLLM(["ok"] * 10))
+    deps.summarizer = Summ()
+    sid = await deps.store.create_session()
+    for i in range(8):  # 16+ messages → older ones fall out of the 12-message window
+        await turn(deps, sid, f"question {i} about refunds")
+    assert background_tasks()  # strong references are held while running
+    await drain_background()
+    assert not background_tasks()
+    assert (await deps.store.load(sid)).summary == "Priya asked about refunds."

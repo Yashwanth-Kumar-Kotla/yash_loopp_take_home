@@ -14,6 +14,7 @@ G1 intent (fast classifier, BEFORE any retrieval or tool)
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -56,6 +57,26 @@ POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
+
+# Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
+# tasks, so an unreferenced task can be garbage-collected mid-flight.
+_BACKGROUND: set[asyncio.Task[None]] = set()
+
+
+def _spawn(coro: Any) -> None:
+    task = asyncio.get_running_loop().create_task(coro)
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
+
+
+def background_tasks() -> set[asyncio.Task[None]]:
+    return set(_BACKGROUND)
+
+
+async def drain_background() -> None:
+    """Await in-flight background work (tests, graceful shutdown)."""
+    while _BACKGROUND:
+        await asyncio.gather(*list(_BACKGROUND), return_exceptions=True)
 
 
 class AgentLLM(Protocol):
@@ -132,6 +153,7 @@ class _Turn:
         store = self.d.store
         conv = await store.load(self.ctx.session_id)
         self.facts, self.chaos, self.summary = conv.facts, conv.chaos, conv.summary
+        self.facts.turn_number += 1
         self.history = list(conv.messages)
         await self._persist(StoredMessage(role="user", mode=self.mode, content=self.text))
 
@@ -166,7 +188,7 @@ class _Turn:
             status="failed" if self.failed else "done",
         )
         if self.d.summarizer is not None and len(self.history) > WINDOW:
-            asyncio.get_running_loop().create_task(store.maybe_summarize(sid, self.d.summarizer))
+            _spawn(store.maybe_summarize(sid, self.d.summarizer))
         return TurnEndEvent(
             turn_id=self.ctx.turn_id,
             text=self.final_text,
@@ -186,6 +208,9 @@ class _Turn:
 
     async def _route(self) -> AsyncIterator[AgentEvent]:
         pending = self.facts.pending_confirmation
+        if pending is not None and self.facts.turn_number - pending.proposed_turn_number > 1:
+            # Stale: the conversation moved on since the proposal. A later "yes" must not execute it.
+            self.facts.pending_confirmation = pending = None
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )
@@ -364,6 +389,10 @@ class _Turn:
                 detail=result.error.message if result.error else None,
             )
 
+        stored_args = args
+        if name == "verify_customer":  # never store or re-send the PIN once it has been used
+            await self._mask_pin(str(args.get("pin", "")))
+            stored_args = {**args, "pin": "****"}
         await self._persist(
             StoredMessage(
                 role="assistant",
@@ -371,7 +400,7 @@ class _Turn:
                 content=preamble.strip(),
                 tool_name=name,
                 tool_call_id=call_id,
-                tool_args=args,
+                tool_args=stored_args,
             )
         )
         await self._persist(
@@ -406,6 +435,7 @@ class _Turn:
                 },
                 idempotency_key="",
                 proposed_turn_id=self.ctx.turn_id,
+                proposed_turn_number=self.facts.turn_number,
                 summary="Escalate this to a human agent",
             )
         if code == "locked_out" or (code == "verification_failed" and self.facts.pin_attempts >= 3):
@@ -430,6 +460,18 @@ class _Turn:
         }.get(reason, prompts.HANDOFF_VOICE if voice else prompts.HANDOFF_TEXT)
         async for ev in self._say(template.format(ticket_id=self.ticket_id)):
             yield ev
+
+    async def _mask_pin(self, pin: str) -> None:
+        """Once a PIN has been used (right or wrong), scrub it from this turn's stored user message and from
+        the in-memory history, so it is never stored or re-sent to the model on later turns."""
+        if not re.fullmatch(r"\d{4}", pin):
+            return
+        await self.d.store.mask_in_turn(self.ctx.session_id, self.ctx.turn_id, pin)
+        word = re.compile(rf"\b{pin}\b")
+        self.text = word.sub("****", self.text)
+        for m in self.history:
+            if m.role == "user" and pin in m.content:
+                m.content = word.sub("****", m.content)
 
     def _escalation_summary(self) -> str:
         return f"Customer asked: {self.text}"[:600]
