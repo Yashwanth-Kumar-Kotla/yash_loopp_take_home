@@ -204,6 +204,7 @@ class _Turn:
         self.force_tool: str | None = None
         self.needs_kb = False  # G1: the answer states policy/how-to facts → a search this turn is mandatory
         self.kb_forced = False
+        self._speculative: list[asyncio.Task[Any]] = []
         self.identity_locked = False
         self.missing_creds: list[str] = []  # verification refused: the customer hasn't given these yet
         self.verify_failed_left: int | None = None  # verification attempted and didn't match
@@ -235,6 +236,9 @@ class _Turn:
             completed = True
             yield await self._finalize()
         finally:
+            for t in self._speculative:
+                if not t.done():
+                    t.cancel()
             if not completed:
                 # Cancelled mid-turn (voice barge-in, or the chat client went away). Keep what already
                 # happened: verification, pending confirmations and consumed chaos flags. Shielded so a
@@ -311,6 +315,28 @@ class _Turn:
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )
+        # Latency: while G1 classifies, also search the knowledge base with the customer's own words.
+        # If G1 then says the answer needs policy facts, the results are ready and the model answers
+        # in ONE step (live traces: every extra model step costs ~0.66 s). It runs on a copy of the
+        # facts with chaos off, so an unused search leaves no trace. Skipped when an unverified
+        # customer just gave credentials (search must wait for verification: tier-filtered docs)
+        # or when a yes/no is pending.
+        gave_credentials = not self.facts.verified_customer_id and bool(_EMAIL.search(self.text))
+        spec_search: tuple[asyncio.Task[ToolResult], SessionFacts] | None = None
+        if (
+            pending is None
+            and self.facts.email_to_confirm is None
+            and not gave_credentials
+            and len(self.text.split()) >= 2
+        ):
+            spec_ctx = self._tool_ctx(False)
+            spec_ctx.facts = self.facts.model_copy(deep=True)
+            spec_ctx.chaos = ChaosFlags()
+            spec_search = (
+                asyncio.ensure_future(execute("search_policies", {"query": self.text[:300]}, spec_ctx)),
+                spec_ctx.facts,
+            )
+            self._speculative.append(spec_search[0])
         # Latency: while G1 classifies, start the main model's first step speculatively. Skipped when an
         # action awaits confirmation (the affirm/deny outcome must be in the model's context).
         prefetch = (
@@ -389,8 +415,24 @@ class _Turn:
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope"
-        gave_credentials = not self.facts.verified_customer_id and bool(_EMAIL.search(self.text))
-        if self.needs_kb and prefetch is not None and not self.searched and not gave_credentials:
+        if self.needs_kb and spec_search is not None and not self.searched:
+            # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
+            # model step
+            if prefetch is not None:
+                await prefetch.cancel()  # it was generated without these results
+                prefetch = None
+            async for ev in self._run_tool(
+                "search_policies",
+                {"query": self.text[:300]},
+                f"kb_{self.ctx.turn_id[:8]}",
+                precomputed=spec_search,
+            ):
+                yield ev
+            if self.escalate_reason or self.ask_verify:
+                async for ev in self._after_tool_stop():
+                    yield ev
+                return
+        elif self.needs_kb and prefetch is not None and not self.searched and not gave_credentials:
             # (with credentials in the message, let the model verify first: a search before verification only
             # sees public docs, and the final-answer gate still guarantees a search happens)
             # A policy answer must come from retrieval. If the speculative step starts by writing text instead
@@ -510,10 +552,23 @@ class _Turn:
                     ):
                         yield ev
                     return
-                if self.needs_account and not self.account_checked and self.facts.verified_customer_id:
-                    self.force_tool = (
-                        "get_account_overview"  # just verified: fetch live data before answering
-                    )
+                if call_name == "verify_customer" and self.facts.verified_customer_id:
+                    # Just verified: run the lookups this turn needs ourselves instead of spending a model
+                    # step on each (live traces: ~0.66 s per step). The search now sees the customer's tier.
+                    if self.needs_account and not self.account_checked:
+                        async for ev in self._run_tool(
+                            "get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"
+                        ):
+                            yield ev
+                    if self.needs_kb and not self.searched:
+                        async for ev in self._run_tool(
+                            "search_policies", {"query": self.text[:300]}, f"kb_{self.ctx.turn_id[:8]}"
+                        ):
+                            yield ev
+                        if self.escalate_reason or self.ask_verify:
+                            async for ev in self._after_tool_stop():
+                                yield ev
+                            return
                 continue
 
             if self.needs_kb and not self.searched and not self.kb_forced:
@@ -592,21 +647,36 @@ class _Turn:
         )
 
     async def _run_tool(
-        self, name: str, args: dict[str, Any], call_id: str, *, confirmed: bool = False, preamble: str = ""
+        self,
+        name: str,
+        args: dict[str, Any],
+        call_id: str,
+        *,
+        confirmed: bool = False,
+        preamble: str = "",
+        precomputed: "tuple[asyncio.Task[ToolResult], SessionFacts] | None" = None,
     ) -> AsyncGenerator[AgentEvent, None]:
         spec = REGISTRY.get(name)
-        async with self.tracer.span("tool", name, args=args, confirmed=confirmed) as s:
+        async with self.tracer.span(
+            "tool", name, args=args, confirmed=confirmed, speculative=precomputed is not None
+        ) as s:
             # Start the tool BEFORE announcing it. A write is tracked as background work and awaited through
             # a shield, so it completes even if the client disconnects while it runs (or right after the
             # "Processing refund…" chip was sent). No half-done refunds, and no confirmed action dropped.
-            task: asyncio.Task[ToolResult] = asyncio.ensure_future(
-                execute(name, args, self._tool_ctx(confirmed))
+            task: asyncio.Task[ToolResult] = (
+                precomputed[0]
+                if precomputed
+                else asyncio.ensure_future(execute(name, args, self._tool_ctx(confirmed)))
             )
             if spec and spec.writes:
                 _BACKGROUND.add(task)
                 task.add_done_callback(_BACKGROUND.discard)
             yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
             result: ToolResult = await (asyncio.shield(task) if spec and spec.writes else task)
+            if precomputed:  # adopt what the speculative run retrieved (it ran on a copy of the facts)
+                for cid in precomputed[1].policy_chunk_ids_seen:
+                    if cid not in self.facts.policy_chunk_ids_seen:
+                        self.facts.policy_chunk_ids_seen.append(cid)
             s.set(
                 ok=result.ok, attempts=result.attempts, error_code=result.error.code if result.error else None
             )
@@ -721,6 +791,16 @@ class _Turn:
         for m in self.history:
             if m.role == "user" and pin in m.content:
                 m.content = word.sub("****", m.content)
+
+    async def _after_tool_stop(self) -> AsyncGenerator[AgentEvent, None]:
+        """A tool result that ends the turn: low-confidence escalation, or ask the caller to verify."""
+        if self.escalate_reason:
+            async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
+                yield ev
+            return
+        voice = self.mode == "voice"
+        async for ev in self._say(prompts.VERIFY_FOR_PLAN_VOICE if voice else prompts.VERIFY_FOR_PLAN_TEXT):
+            yield ev
 
     def _needs_readback(self, args: dict[str, Any]) -> bool:
         """Voice only: verify an email only after reading it back and hearing "yes" (speech-to-text often

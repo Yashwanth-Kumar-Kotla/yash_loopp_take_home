@@ -119,10 +119,14 @@ class FakeLLM:
 
 
 class StubRetriever:
-    def __init__(self, band: str = "answer", conf: float = 0.9) -> None:
-        self.band, self.conf = band, conf
+    def __init__(self, band: str = "answer", conf: float = 0.9, delay: float = 0.0) -> None:
+        self.band, self.conf, self.delay = band, conf, delay
+        self.queries: list[tuple[str, str | None]] = []
 
     async def search(self, query: str, tier: str | None, k: int = 5) -> RetrievalResult:
+        self.queries.append((query, tier))
+        if self.delay:
+            await asyncio.sleep(self.delay)
         return RetrievalResult(
             chunks=[
                 ScoredChunk(
@@ -765,7 +769,7 @@ async def test_account_question_with_credentials_verifies_then_forces_lookup(poo
     sid = await deps.store.create_session()
     ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Was my last order refunded?")
     assert [e.name for e in of(ev, "tool_start")] == ["verify_customer", "get_account_overview"]
-    assert llm.forced == ["get_account_overview"]
+    assert llm.forced == []  # the lookup is run by the system right after verification (no model step)
 
 
 async def test_account_answer_without_lookup_is_never_shown(pool: asyncpg.Pool) -> None:
@@ -861,17 +865,19 @@ async def test_voice_prompt_asks_to_read_back_email() -> None:
 
 
 async def test_policy_answer_without_retrieval_forces_a_search(pool: asyncpg.Pool) -> None:
-    """Live voice test: 'How do I reset my password?' was answered from the model's own knowledge."""
-    llm = FakeLLM(
-        ["Use the Forgot password link.", "Use Forgot password on the sign-in page [c1]."],
-        intents=["in_scope+kb"],
-    )
+    """Live voice test: 'How do I reset my password?' was answered from the model's own knowledge. Now the
+    search runs alongside G1 and its results are in context before the model writes a single word."""
+    llm = FakeLLM(["Use Forgot password on the sign-in page [c1]."], intents=["in_scope+kb"])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
     ev = await turn(deps, sid, "How do I reset my password?")
-    assert llm.forced == ["search_policies"]
+    assert llm.forced == []
     assert [e.name for e in of(ev, "tool_start")] == ["search_policies"]
-    assert text_of(ev) == "Use Forgot password on the sign-in page [c1]."  # the ungrounded draft never shows
+    assert text_of(ev) == "Use Forgot password on the sign-in page [c1]."
+    answer_ctx = llm.messages_seen[-1]
+    assert any(
+        m["role"] == "tool" and '"chunks"' in m["content"] for m in answer_ctx
+    )  # grounded before answering
 
 
 async def test_policy_answer_with_retrieval_is_not_forced(pool: asyncpg.Pool) -> None:
@@ -937,18 +943,17 @@ async def test_identity_and_audio_repair_copy(pool: asyncpg.Pool, intent: str, m
 
 
 async def test_kb_question_cancels_a_speculative_text_draft_early(pool: asyncpg.Pool) -> None:
-    """Live trace: the speculative step wrote a 2.3 s answer from memory, which was then discarded. When G1
-    says needs_kb and the speculation starts with text, cancel it at once and force the search."""
-    draft = "From memory: use the forgot password link on the sign in page then check your inbox."
-    llm = FakeLLM([draft, "Use Forgot password [c1]."], intents=["in_scope+kb"], word_delay=0.02)
+    """Live trace: the speculative step drafted a 2.3 s answer from memory that was then discarded. With the
+    search running alongside G1, an ungrounded speculative step is cancelled before it produces anything."""
+    answer = "Use Forgot password [c1]."
+    llm = FakeLLM([answer], intents=["in_scope+kb"], word_delay=0.02)
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
     ev = await turn(deps, sid, "How do I reset my password?")
-    assert llm.forced == ["search_policies"]
-    assert llm.calls == 3  # speculation (cut short) → forced search → grounded answer
-    assert "From memory" not in text_of(ev)
-    draft_words = len(draft.split())
-    assert llm.words_emitted - len("Use Forgot password [c1].".split()) <= 2 < draft_words  # cut at word 1
+    assert llm.forced == []
+    assert llm.calls == 1  # only the grounded answer was generated
+    assert llm.words_emitted == len(answer.split())  # no draft words at all
+    assert text_of(ev) == answer
 
 
 async def test_kb_question_keeps_speculation_that_searches(pool: asyncpg.Pool) -> None:
@@ -966,11 +971,66 @@ async def test_kb_question_with_credentials_verifies_before_searching(pool: asyn
     """Live: 'I'm ent.eli@…, PIN 3333. How do we set up SSO?' was searched BEFORE verification, so the search
     only saw public docs (SSO is Enterprise-only). With credentials in the message, verify first."""
     eli = ("verify_customer", {"email": "ent.eli@example.com", "pin": "3333"})
-    llm = FakeLLM(
-        [eli, ("search_policies", {"query": "sso okta"}), "Set up SAML SSO in Admin [c1]."],
-        intents=["in_scope+kb"],
-    )
+    llm = FakeLLM([eli, "Set up SAML SSO in Admin [c1]."], intents=["in_scope+kb"])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
     ev = await turn(deps, sid, "I'm ent.eli@example.com with PIN 3333. How do we set up SSO with Okta?")
     assert [e.name for e in of(ev, "tool_start")] == ["verify_customer", "search_policies"]
+    assert deps.retriever.queries[-1][1] == "enterprise"  # type: ignore[attr-defined]  # tier-filtered search
+
+
+# ---------------------------------------------------------------- latency: fewer sequential model steps
+
+
+async def test_kb_question_searches_in_parallel_with_g1(pool: asyncpg.Pool) -> None:
+    """Policy questions: the search runs WHILE G1 classifies, so the model answers in one step.
+    Sequential would be G1 (0.3) + model decides to search + search (0.3) + answer ≥ 0.6 s."""
+    # step 1 is consumed by the speculative model step, which is cancelled because it ran without the search
+    llm = FakeLLM(
+        ["(speculative draft, discarded)", "Use Forgot password on the sign-in page [c1]."],
+        intents=["in_scope+kb"],
+        g1_delay=0.3,
+        ttft_delay=0.05,
+    )
+    deps = make_deps(pool, llm)
+    deps.retriever = StubRetriever(delay=0.3)  # type: ignore[assignment]
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How do I reset my password?")
+    assert [e.name for e in of(ev, "tool_start")] == ["search_policies"]
+    ttft = of(ev, "turn_end")[0].ttft_ms
+    assert ttft is not None and ttft < 550, ttft
+    assert llm.forced == []
+    assert "Use Forgot password" in text_of(ev)
+
+
+async def test_speculative_search_is_discarded_when_not_needed(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["You're welcome!"], intents=["chitchat"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "thanks a lot!")
+    assert of(ev, "tool_start") == []
+
+
+async def test_lookups_after_verification_run_without_model_steps(pool: asyncpg.Pool) -> None:
+    """Refund request with credentials: verify (model) → overview + refund-policy search run by the SYSTEM
+    → the model proposes the refund. Previously each lookup cost its own model step."""
+    llm = FakeLLM(
+        [
+            VERIFY,
+            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
+            "I can refund $79 on ORD-1182 [c1]. Confirm?",
+        ],
+        intents=["in_scope+account+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Please refund my most recent order.")
+    assert [e.name for e in of(ev, "tool_start")] == [
+        "verify_customer",
+        "get_account_overview",
+        "search_policies",
+        "issue_refund",
+    ]
+    assert llm.forced == []
+    assert llm.calls == 3  # verify step, refund step, final text: no model steps for the lookups
+    assert deps.retriever.queries[-1][1] == "pro"  # type: ignore[attr-defined]  # searched AFTER verify, with tier
