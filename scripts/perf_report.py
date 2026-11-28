@@ -4,7 +4,7 @@
     uv run python scripts/perf_report.py --minutes 15    # a shorter window
     uv run python scripts/perf_report.py --session <id>  # one conversation
 
-Reads the `spans` and `messages` tables (the same data the observability drawer will show).
+Reads the `spans` and `messages` tables (the same data the observability drawer shows).
 """
 
 import argparse

@@ -289,3 +289,15 @@ async def test_demo_reset_404_when_disabled(pool: asyncpg.Pool) -> None:
     app, _ = await new_app(pool, demo_chaos=False)
     async with client(app) as c:
         assert (await c.post("/demo/reset")).status_code == 404
+
+
+async def test_trace_spans_use_iso_timestamps(pool: asyncpg.Pool) -> None:
+    """Browsers can't reliably parse Python's str(datetime) ("2026-11-27 18:00:00.123456+00:00")."""
+    import re
+
+    app, sid = await new_app(pool)
+    async with client(app) as c:
+        await c.post("/chat", json=body(sid))
+        r = await c.get(f"/traces/{sid}?follow=false")
+    started = [d["span"]["started_at"] for e, d in frames(r.text) if e == "span"]
+    assert started and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}\+00:00", t) for t in started)

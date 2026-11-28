@@ -229,6 +229,8 @@ async def test_turn_persists_messages_and_reports_cost(pool: asyncpg.Pool) -> No
     end = of(ev, "turn_end")[0]
     assert end.cost_usd > 0 and end.usage.input_tokens >= 150  # main LLM + G1 classifier
     assert end.ttft_ms is not None and end.latency_ms >= end.ttft_ms
+    turn_span = next(e.span for e in of(ev, "span") if e.span.kind == "turn")
+    assert turn_span.attrs["ttft_ms"] == end.ttft_ms  # the drawer's "first token" matches the message footer
     roles = await pool.fetch("SELECT role FROM messages WHERE session_id = $1::uuid ORDER BY id", sid)
     assert [r["role"] for r in roles] == ["user", "assistant"]
     assert ev[-1].type == "turn_end"

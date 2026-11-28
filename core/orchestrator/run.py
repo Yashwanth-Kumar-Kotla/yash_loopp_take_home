@@ -222,7 +222,8 @@ class _Turn:
 
         completed = False
         try:
-            async with self.tracer.span("turn", "turn", mode=self.mode, preemptive=self.ctx.preemptive):
+            preemptive = self.ctx.preemptive
+            async with self.tracer.span("turn", "turn", mode=self.mode, preemptive=preemptive) as tspan:
                 if await store.tokens_used(self.ctx.session_id) > TOKEN_BUDGET:
                     yield self._error("budget", retryable=False)
                 else:
@@ -231,6 +232,7 @@ class _Turn:
                             yield ev
                             for s in self._drain_spans():
                                 yield s
+                tspan.set(ttft_ms=self.ttft_ms)  # first word the customer saw: the drawer's "first token"
             for s in self._drain_spans():
                 yield s
             completed = True

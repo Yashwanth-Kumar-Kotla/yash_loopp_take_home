@@ -5,6 +5,8 @@ import { Banners } from "@/components/Banners";
 import { Composer } from "@/components/Composer";
 import { ChaosMenu, ModeToggle, PersonaPicker, SessionMeter } from "@/components/Header";
 import { MessageBubble } from "@/components/MessageBubble";
+import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
+import { useTraces } from "@/lib/useTraces";
 import {
   ApiError,
   chaosEnabled,
@@ -21,6 +23,7 @@ import { VoicePanel, type VoiceConn } from "@/components/VoicePanel";
 import { initialState, reduce } from "@/state/conversation";
 
 const SESSION_KEY = "nimbus.session";
+const DRAWER_KEY = "nimbus.drawer";
 
 const STARTERS = [
   { label: "Policy question", text: "How much can I get refunded on the Pro plan?" },
@@ -40,6 +43,17 @@ export default function Console() {
   const [voiceConn, setVoiceConn] = useState<VoiceConn | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const abort = useRef<AbortController | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  useEffect(() => setDrawerOpen(localStorage.getItem(DRAWER_KEY) === "1"), []);
+  const toggleDrawer = useCallback(() => {
+    setDrawerOpen((o) => {
+      localStorage.setItem(DRAWER_KEY, o ? "0" : "1");
+      return !o;
+    });
+  }, []);
+  // the feed stays connected while the drawer is closed, so the header badge always shows the last turn's time
+  const traces = useTraces(sessionId, true);
+  const lastTurnMs = traces.spans.findLast((s) => s.kind === "turn")?.duration_ms;
 
   const newSession = useCallback(async () => {
     const { session_id } = await createSession();
@@ -151,6 +165,21 @@ export default function Console() {
           )}
           <ModeToggle mode={state.mode} onChange={(mode) => void switchMode(mode)} voiceReady={!!sessionId && !state.busy} />
           <button
+            onClick={toggleDrawer}
+            aria-pressed={drawerOpen}
+            className={`flex items-center gap-1.5 rounded-md border px-3 py-1.5 font-mono text-[12px] hover:border-ink/30 ${
+              drawerOpen ? "border-ink bg-ink text-paper" : "border-rule bg-card text-ink-2"
+            }`}
+            title="Traces, latency, tokens, cost and guardrail decisions for every turn"
+          >
+            Traces
+            {lastTurnMs !== undefined && (
+              <span className={`tabular-nums ${drawerOpen ? "text-paper/70" : "text-muted"}`}>
+                {lastTurnMs >= 1000 ? `${(lastTurnMs / 1000).toFixed(1)}s` : `${Math.round(lastTurnMs)}ms`}
+              </span>
+            )}
+          </button>
+          <button
             onClick={() => void newSession()}
             disabled={state.busy}
             className="rounded-md border border-rule bg-card px-3 py-1.5 font-mono text-[12px] text-ink-2 hover:border-ink/30 disabled:opacity-40"
@@ -161,6 +190,8 @@ export default function Console() {
         </div>
       </header>
 
+      <div className="flex min-h-0 flex-1">
+      <div className="flex min-w-0 flex-1 flex-col">
       <main ref={scroller} className="flex-1 overflow-y-auto">
         <div className="mx-auto flex min-h-full max-w-[760px] flex-col px-6 pb-6 pt-6">
           <Banners banners={state.banners} onDismiss={(id) => dispatch({ type: "dismiss_banner", id })} />
@@ -221,6 +252,9 @@ export default function Console() {
           )}
         </div>
       </footer>
+      </div>
+      {drawerOpen && <ObservabilityDrawer spans={traces.spans} live={traces.live} onClose={toggleDrawer} />}
+      </div>
     </div>
   );
 }

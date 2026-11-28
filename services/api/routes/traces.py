@@ -4,6 +4,7 @@ Polling the spans table makes this work for BOTH processes: chat turns (api) and
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from datetime import UTC
 
 from fastapi import APIRouter, Depends
 from sse_starlette.sse import EventSourceResponse
@@ -27,6 +28,8 @@ async def _spans(deps: Deps, session_id: str, follow: bool) -> AsyncIterator[dic
         for r in rows:
             last = r["seq"]
             span = {k: v for k, v in dict(r).items() if k != "seq"}
+            # ISO 8601 with milliseconds: what browsers parse reliably (str(datetime) has a space + µs)
+            span["started_at"] = r["started_at"].astimezone(UTC).isoformat(timespec="milliseconds")
             yield {"event": "span", "data": json.dumps({"span": span}, default=str)}
         if not follow and len(rows) < 500:
             return
