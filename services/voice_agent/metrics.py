@@ -1,5 +1,6 @@
 """LiveKit pipeline metrics → our spans, so voice turns get STT / end-of-turn / TTS bars in the waterfall."""
 
+from datetime import datetime
 from typing import Any
 
 from livekit.agents.metrics import EOUMetrics, STTMetrics, TTSMetrics
@@ -42,3 +43,18 @@ def to_span(m: Any) -> SpanSpec | None:
             },
         )
     return None
+
+
+class PendingSpans:
+    """End-of-turn metrics arrive BEFORE the reply (and its turn id) exists. Hold them, with their original
+    end time, and file them under the turn that starts next."""
+
+    def __init__(self) -> None:
+        self._items: list[tuple[SpanSpec, datetime]] = []
+
+    def add(self, spec: SpanSpec, *, ended_at: datetime) -> None:
+        self._items.append((spec, ended_at))
+
+    def drain(self) -> list[tuple[SpanSpec, datetime]]:
+        items, self._items = self._items, []
+        return items

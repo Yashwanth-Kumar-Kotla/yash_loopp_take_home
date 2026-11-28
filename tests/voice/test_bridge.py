@@ -234,3 +234,18 @@ async def test_no_filler_for_fast_tool_turns() -> None:
         )
     )
     assert out == ["Quick."]
+
+
+def test_end_of_turn_spans_wait_for_the_turn_they_belong_to() -> None:
+    """LiveKit reports the end-of-turn delay BEFORE our reply (and its turn id) starts. It must be filed under
+    the NEW turn, with its original timestamp, not under whatever turn ran before."""
+    from datetime import UTC, datetime
+
+    from services.voice_agent.metrics import PendingSpans
+
+    pending = PendingSpans()
+    t = datetime(2026, 11, 27, 18, 0, 0, tzinfo=UTC)
+    pending.add(("eou", "end of turn", 420.0, {"transcription_delay_ms": 180}), ended_at=t)
+    drained = pending.drain()
+    assert drained == [(("eou", "end of turn", 420.0, {"transcription_delay_ms": 180}), t)]
+    assert pending.drain() == []

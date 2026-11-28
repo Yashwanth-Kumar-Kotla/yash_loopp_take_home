@@ -1034,3 +1034,51 @@ async def test_lookups_after_verification_run_without_model_steps(pool: asyncpg.
     assert llm.forced == []
     assert llm.calls == 3  # verify step, refund step, final text: no model steps for the lookups
     assert deps.retriever.queries[-1][1] == "pro"  # type: ignore[attr-defined]  # searched AFTER verify, with tier
+
+
+# ---------------------------------------------------------------- observability: what the drawer shows
+
+
+def capture_spans(deps: Deps) -> list[Any]:
+    seen: list[Any] = []
+
+    async def sink(sp: Any) -> None:
+        seen.append(sp)
+
+    deps.tracer_sinks = [sink]
+    return seen
+
+
+async def test_llm_span_records_prompt_cost_and_ttft(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "You're verified, Priya."])
+    deps = make_deps(pool, llm)
+    spans = capture_spans(deps)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "pro.priya@example.com PIN 2222")
+    steps = [sp for sp in spans if sp.kind == "llm"]
+    assert steps, "no model-step spans"
+    last = steps[-1].attrs
+    assert last["prompt"][0]["role"] == "system"
+    assert last["cost_usd"] > 0 and last["ttft_ms"] is not None
+    assert "2222" not in json.dumps(last["prompt"])  # PIN never reaches the trace
+
+
+async def test_g1_span_records_tokens_and_cost(pool: asyncpg.Pool) -> None:
+    deps = make_deps(pool, FakeLLM(["Hello!"]))
+    spans = capture_spans(deps)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "how do refunds work?")
+    g1 = next(sp for sp in spans if sp.kind == "guard" and sp.name == "G1")
+    assert g1.attrs["input_tokens"] == 50 and g1.attrs["cost_usd"] > 0
+
+
+async def test_search_span_records_retrieval_scores(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["Up to $100 [c1]."], intents=["in_scope+kb"])
+    deps = make_deps(pool, llm)
+    spans = capture_spans(deps)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "How much can I get refunded on Pro?")
+    search = next(sp for sp in spans if sp.kind == "tool" and sp.name == "search_policies")
+    r = search.attrs["retrieval"]
+    assert r["band"] == "answer" and r["confidence"] == 0.9
+    assert r["chunks"][0] == {"id": "refunds#1", "cite": "c1", "cosine": 0.66}

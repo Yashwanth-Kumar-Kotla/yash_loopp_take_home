@@ -13,6 +13,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterable
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any
 
 from livekit import agents
@@ -36,7 +37,7 @@ from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
 from core.pricing import Usage, cost_usd
 from core.tracing.tracer import Tracer, db_sink
 from services.voice_agent.bridge import events_to_speech, record_interruption
-from services.voice_agent.metrics import to_span
+from services.voice_agent.metrics import PendingSpans, to_span
 
 log = logging.getLogger("voice")
 AGENT_NAME = "support-agent"
@@ -76,11 +77,12 @@ server = AgentServer(setup_fnc=prewarm, num_idle_processes=2)
 
 
 class SupportAgent(Agent):
-    def __init__(self, deps: Deps, session_id: str, publish: Any) -> None:
+    def __init__(self, deps: Deps, session_id: str, publish: Any, on_turn_start: Any = None) -> None:
         # Instructions are unused: our orchestrator builds its own prompts. LiveKit requires the field.
         super().__init__(instructions="Nimbus support agent (replies come from the orchestrator).")
         self.deps, self.session_id, self.publish = deps, session_id, publish
         self.current_turn_id: str | None = None
+        self.on_turn_start = on_turn_start
 
     async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
@@ -93,6 +95,8 @@ class SupportAgent(Agent):
             return
         turn_id = str(uuid.uuid4())
         self.current_turn_id = turn_id
+        if self.on_turn_start is not None:
+            await self.on_turn_start(turn_id)
         store = self.deps.store
         try:
             async with store.turn_lock(self.session_id):
@@ -161,7 +165,14 @@ async def entrypoint(ctx: JobContext) -> None:
             json.dumps(envelope, default=str).encode(), reliable=True, topic=EVENTS_TOPIC
         )
 
-    agent = SupportAgent(deps, session_id, publish)
+    pending_eou = PendingSpans()
+
+    async def file_pending_under(turn_id: str) -> None:
+        tracer = Tracer(session_id, turn_id, [db_sink(deps.pool)])
+        for (kind, name, ms, attrs), ended_at in pending_eou.drain():
+            await tracer.record_external(kind, name, duration_ms=ms, attrs=attrs, ended_at=ended_at)
+
+    agent = SupportAgent(deps, session_id, publish, on_turn_start=file_pending_under)
     session = build_session(ctx.proc)
     tasks: set[asyncio.Task[Any]] = set()
 
@@ -187,6 +198,9 @@ async def entrypoint(ctx: JobContext) -> None:
             model="", stt_seconds=attrs.get("stt_seconds", 0.0), tts_chars=attrs.get("characters", 0)
         )
         attrs["cost_usd"] = round(cost_usd(usage, deps.pricing), 6)
+        if kind == "eou":  # belongs to the turn that is about to start, not the previous one
+            pending_eou.add(spec, ended_at=datetime.now(UTC))
+            return
         tracer = Tracer(session_id, agent.current_turn_id or f"voice-{session_id[:8]}", [db_sink(deps.pool)])
         spawn(tracer.record_external(kind, name, duration_ms=ms, attrs=attrs))
 

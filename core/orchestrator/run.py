@@ -356,7 +356,13 @@ class _Turn:
                 self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
             )
             intent, needs_account = g1.intent, g1.needs_account
-            s.set(intent=intent, needs_account=needs_account, needs_kb=g1.needs_kb, timed_out=timed_out)
+            s.set(
+                intent=intent,
+                needs_account=needs_account,
+                needs_kb=g1.needs_kb,
+                timed_out=timed_out,
+                **_usage_attrs(usage, self.d.pricing),
+            )
         if usage:
             self.usages.append(usage)
 
@@ -485,13 +491,23 @@ class _Turn:
             )
             self.force_tool = None
             text, call_id, call_name, call_args = "", None, None, ""
-            async with self.tracer.span("llm", f"llm step {step + 1}", model=self.d.llm.model) as s:
+            step_messages = self._messages()
+            async with self.tracer.span(
+                "llm",
+                f"llm step {step + 1}",
+                model=self.d.llm.model,
+                prompt=_prompt_snapshot(step_messages),
+                tools_offered=bool(tools),
+                forced_tool=self.force_tool_name(forced),
+            ) as s:
+                step_t0 = time.perf_counter()
+                first_delta = True
                 try:
                     source = (
                         prefetch
                         if step == 0 and prefetch is not None
                         else self.d.llm.stream(
-                            self._messages(),
+                            step_messages,
                             tools,
                             first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
                             chaos=self.chaos,
@@ -499,6 +515,9 @@ class _Turn:
                         )
                     )
                     async for delta in source:
+                        if first_delta and isinstance(delta, TextDelta | ToolCallDelta):
+                            first_delta = False
+                            s.set(ttft_ms=round((time.perf_counter() - step_t0) * 1000))
                         if isinstance(delta, TextDelta):
                             text += delta.text
                             if not buffer:
@@ -513,6 +532,7 @@ class _Turn:
                                 input_tokens=delta.usage.input_tokens,
                                 output_tokens=delta.usage.output_tokens,
                                 cached_tokens=delta.usage.cached_tokens,
+                                cost_usd=round(cost_usd(delta.usage, self.d.pricing), 6),
                             )
                         elif isinstance(delta, Done):
                             s.set(model=delta.model, finish_reason=delta.finish_reason)
@@ -604,7 +624,11 @@ class _Turn:
                     result, usage = await check_grounding(
                         self.d.llm, self.d.classifier_model, text, self.last_chunks
                     )
-                    s.set(supported=result.supported, unsupported_claims=result.unsupported_claims)
+                    s.set(
+                        supported=result.supported,
+                        unsupported_claims=result.unsupported_claims,
+                        **_usage_attrs(usage, self.d.pricing),
+                    )
                 if usage:
                     self.usages.append(usage)
                 supported = result.supported
@@ -673,6 +697,17 @@ class _Turn:
                 task.add_done_callback(_BACKGROUND.discard)
             yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
             result: ToolResult = await (asyncio.shield(task) if spec and spec.writes else task)
+            if name == "search_policies" and result.ok and result.data:
+                s.set(
+                    retrieval={
+                        "confidence": result.data["confidence"],
+                        "band": result.data["band"],
+                        "chunks": [
+                            {"id": c["id"], "cite": c["cite"], "cosine": c["cosine"]}
+                            for c in result.data["chunks"]
+                        ],
+                    }
+                )
             if precomputed:  # adopt what the speculative run retrieved (it ran on a copy of the facts)
                 for cid in precomputed[1].policy_chunk_ids_seen:
                     if cid not in self.facts.policy_chunk_ids_seen:
@@ -791,6 +826,10 @@ class _Turn:
         for m in self.history:
             if m.role == "user" and pin in m.content:
                 m.content = word.sub("****", m.content)
+
+    @staticmethod
+    def force_tool_name(forced: Any) -> str | None:
+        return forced["function"]["name"] if isinstance(forced, dict) else None
 
     async def _after_tool_stop(self) -> AsyncGenerator[AgentEvent, None]:
         """A tool result that ends the turn: low-confidence escalation, or ask the caller to verify."""
@@ -912,3 +951,34 @@ def _summarize(name: str, r: ToolResult) -> str:
     if name == "get_account_overview":
         return f"{len(data.get('orders', []))} orders · {data.get('tier')} plan"
     return "done"
+
+
+def _prompt_snapshot(messages: list[dict[str, Any]], limit: int = 1500) -> list[dict[str, Any]]:
+    """What the model saw this step, for the drawer's prompt trace (redacted again by the tracer)."""
+    out = []
+    for m in messages:
+        item: dict[str, Any] = {"role": m["role"]}
+        if m.get("content"):
+            text = str(m["content"])
+            item["content"] = (
+                text if len(text) <= limit else text[:limit] + f"… [{len(text) - limit} more chars]"
+            )
+        if m.get("tool_calls"):
+            item["tool_calls"] = [
+                {"name": c["function"]["name"], "args": c["function"]["arguments"]} for c in m["tool_calls"]
+            ]
+        if m.get("tool_call_id"):
+            item["tool_call_id"] = m["tool_call_id"]
+        out.append(item)
+    return out
+
+
+def _usage_attrs(usage: Usage | None, pricing: Pricing) -> dict[str, Any]:
+    if usage is None:
+        return {}
+    return {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "cost_usd": round(cost_usd(usage, pricing), 6),
+    }
