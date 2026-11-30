@@ -70,6 +70,15 @@ POLICY_BLOCKS = frozenset(
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PIN = re.compile(r"\b(?:pin\s*(?:is|:)?\s*)?(?:\d{4}|\*{4})\b", re.IGNORECASE)
 # A request to refund something of the customer's ("refund my last order", "refund $900 on ORD-2150")
+_DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d{1,2})?)")
+
+
+def _asked_cents(text: str) -> int | None:
+    """The largest dollar amount the customer named ("refund $900 on ORD-2150" → 90000), if any."""
+    amounts = [to_cents(m.replace(",", "")) for m in _DOLLARS.findall(text)]
+    return max(amounts) if amounts else None
+
+
 _REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+\b.*\brefund\b", re.I)
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
 
@@ -360,7 +369,12 @@ class _Turn:
                     chaos=self.chaos,
                 )
             )
-            if self.d.parallel_g1 and pending is None and self.facts.email_to_confirm is None
+            if self.d.parallel_g1
+            and pending is None
+            and self.facts.email_to_confirm is None
+            # Demo chaos: an armed model failure must hit a step the customer sees. A speculative step would
+            # use it up and then be discarded for a policy question, so the 429 / timeout never showed.
+            and not (self.chaos.rate_limit_next or self.chaos.llm_timeout_next)
             else None
         )
         # A plain "yes"/"no" to a pending question needs no classifier (live traces: ~0.75 s to label "yes").
@@ -796,7 +810,9 @@ class _Turn:
             ok=result.ok,
             duration_ms=result.duration_ms,
             error_code=code,
-            summary=_summarize(name, result),
+            # a read that failed once and then worked: show it (the failure handling is part of the story)
+            summary=_summarize(name, result)
+            + (" · recovered on retry" if result.ok and result.attempts > 1 else ""),
         )
         if code and code not in NOT_GATE_CODES:
             yield GuardEvent(
@@ -1043,13 +1059,24 @@ class _Turn:
 
     async def _confirm(self, proposal: PendingAction, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
         voice = self.mode == "voice"
+        cents = to_cents(str(proposal.args["amount"])) if proposal.tool == "issue_refund" else None
+        # The customer named a bigger amount than the gate allowed: say both, so "$500" never looks like a
+        # misheard "$900" (Loom check: the model proposed the cap with no explanation).
+        asked = _asked_cents(self.request_text)
+        partial = cents is not None and asked is not None and asked > cents
         if voice:
             action = proposal.summary
-            if proposal.tool == "issue_refund":  # said, not read: "seventy-nine dollars", "O R D eleven…"
-                cents = to_cents(str(proposal.args["amount"]))
+            if cents is not None:  # said, not read: "seventy-nine dollars", "O R D eleven…"
                 order = spoken_order_id(str(proposal.args["order_id"]))
                 action = f"refund {spoken_dollars(cents)} on order {order}"
-            copy = prompts.CONFIRM_VOICE.format(action=action)
+            if partial:
+                assert asked is not None
+                copy = prompts.CONFIRM_PARTIAL_VOICE.format(asked=spoken_dollars(asked), action=action)
+            else:
+                copy = prompts.CONFIRM_VOICE.format(action=action)
+        elif partial:
+            assert asked is not None
+            copy = prompts.CONFIRM_PARTIAL_TEXT.format(asked=f"${asked / 100:,.2f}", action=proposal.summary)
         else:
             copy = prompts.CONFIRM_TEXT.format(action=proposal.summary)
         if self.last_char and not self.last_char.isspace():  # after words already streamed this turn

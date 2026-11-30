@@ -240,26 +240,31 @@ The demo **Chaos** menu (enabled with `DEMO_CHAOS=true`) injects a tool failure,
 
 ## Measured performance and cost
 
-Production (Vercel → Railway, real models), live smoke suite of 14 scenarios run twice, 42 turns:
+Production (Vercel → Railway, real models), measured from the server's own spans with `scripts/latency_probe.py` (the 14 smoke scenarios run twice, 54 chat turns), plus a real phone call for voice:
 
-| Metric | Value |
-|---|---|
-| First visible token, p50 / p95 | **1.22 s / 2.27 s** |
-| Whole reply, p50 / p95 | **1.66 s / 2.58 s** |
-| Refund request with email and PIN (verify, account, policy, proposal) | **~1.4–1.7 s** to first token (was 4.6 s) |
-| "yes" to a pending refund | **~0.8 s** (no classifier call) |
-| Off-topic decline | ~0.6 s, **$0.00014** |
-| Whole suite (22 turns) | ~$0.02 |
+| Component | What it is | p50 | p95 |
+|---|---|---|---|
+| **Chat: first token** | message received → first word streamed | **1.42 s** | 3.07 s |
+| Chat: whole reply | message received → reply finished | 1.75 s | 3.25 s |
+| G1 scope check | gpt-4.1-mini, on every turn's critical path (hedged) | 0.71 s | 1.10 s |
+| Model step: first token | gpt-5.4-mini | 0.56 s | 0.93 s |
+| Model step: whole step | including tool arguments | 0.84 s | 1.86 s |
+| DB tools | verify, account, refund, ticket | 8 ms | 54 ms |
+| Voice: end of turn | customer stops → turn ends (VAD + turn model) | 0.62 s | 1.61 s |
+| Voice: speech-to-text final | Deepgram | 0.27 s | 1.38 s |
+| Voice: text-to-speech first audio | Cartesia | 0.10 s | 0.11 s |
 
-A turn that needs tools now waits on two model calls in a row: the scope check (~0.6 s) and the answer's first token (~0.5–0.7 s). Everything else runs alongside them or without a model:
+In voice the customer hears a short filler about **1.4 s** after they stop talking and the answer at about **2.1 s** (p50). Specific flows in production: a refund request with email and PIN reaches its first word in ~1.5 s (was 4.6 s), the read-back "yes" in voice in ~0.6 s (was 2.3–3.8 s), and an off-topic decline in ~0.6 s for **$0.00014**. The whole 22-turn suite costs about $0.02.
 
-- The knowledge search starts alongside the scope check, and the scope check runs in parallel with the first model step.
-- After a successful verification, the account lookup and the policy search run directly, at the same time, instead of costing a model step each.
-- For a refund request the system searches the refund policy topic for the customer's plan (confidence 0.93), not the request's own words (0.33, which escalated). That query's embedding is cached at startup.
-- When the refund tool returns a proposal, the system asks for the yes with the gate's exact amount and order. The model's explanation streams before the tool call, so no model step is spent on the question.
-- A plain "yes" or "no" to a pending question is decided without the scope check.
+A turn that needs tools waits on two model calls in a row: the scope check and the answer's first token. Everything else runs alongside them or without a model:
 
-Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24% ([docs/bench.md](docs/bench.md)).
+- The knowledge search starts alongside the scope check, and the scope check runs in parallel with the first model step. If the scope check hasn't answered in 0.8 s, a second identical request is sent and the first answer wins (its p95 was 1.5 s, the timeout).
+- After verification, the account lookup and the policy search run directly and concurrently instead of costing a model step each. In voice the request is carried past the email read-back.
+- A refund request searches the refund policy topic for the customer's plan (confidence 0.93), not the request's own words (0.33, which escalated). That query's embedding is cached at startup.
+- When the refund tool returns a proposal, the system asks for the yes with the gate's exact amount and order, so no model step is spent on the question. A plain "yes" or "no" skips the scope check.
+- A discarded speculative step is cancelled in the background instead of the turn waiting 0.5–0.7 s for its stream to close. OpenAI connections stay open for 60 s instead of 5 s.
+
+The p95 is mostly single slow OpenAI calls. Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24% ([docs/bench.md](docs/bench.md)).
 
 What keeps cost down: a small model for the guard checks, a byte-stable system prompt so OpenAI bills repeats at the cached rate, `reasoning_effort=none`, G3 only in the middle band, a rolling summary instead of the whole history, a 60k token budget per session, an embedding cache, and declines that never reach the main model.
 
