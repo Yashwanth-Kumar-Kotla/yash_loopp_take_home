@@ -12,6 +12,7 @@ from core.db.pool import create_pool
 from core.llm.client import LLMClient
 from core.memory.store import MemoryStore
 from core.orchestrator import prompts
+from core.orchestrator.fast_intent import FastIntent
 from core.orchestrator.guards import LLMSummarizer
 from core.orchestrator.run import Deps
 from core.pricing import load_pricing
@@ -39,6 +40,11 @@ async def build_deps(settings: Settings) -> Deps:
     except Exception:  # noqa: BLE001 - a warm cache is an optimisation; startup must not depend on it
         logging.getLogger(__name__).warning("embedding warm-up failed; queries will embed on first use")
     retriever = Retriever(pool, embedder, settings.tau_lo, settings.tau_hi)
+    try:
+        fast_intent: FastIntent | None = FastIntent.load()
+    except OSError:  # no trained model shipped: G1 decides every turn, as before
+        logging.getLogger(__name__).warning("fast intent model missing; using G1 for every turn")
+        fast_intent = None
     return Deps(
         pool=pool,
         llm=llm,
@@ -49,4 +55,5 @@ async def build_deps(settings: Settings) -> Deps:
         classifier_model=settings.classifier_model,
         tracer_sinks=[db_sink(pool)],
         summarizer=LLMSummarizer(llm, settings.classifier_model),
+        fast_intent=fast_intent,
     )

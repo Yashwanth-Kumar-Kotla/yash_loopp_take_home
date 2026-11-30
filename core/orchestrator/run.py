@@ -41,6 +41,7 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
+from core.orchestrator.fast_intent import FastIntent, decide
 from core.orchestrator.guards import (
     IntentResult,
     check_grounding,
@@ -125,6 +126,8 @@ class Deps:
     tracer_sinks: list[SpanSink] = field(default_factory=list)
     summarizer: Summarizer | None = None
     parallel_g1: bool = True  # speculate the first model step while G1 classifies (latency, spec §8)
+    # Local classifier for the clear cases (~1 ms); G1 decides the rest and shadows these. None: G1 only.
+    fast_intent: "FastIntent | None" = None
 
 
 @dataclass
@@ -367,11 +370,22 @@ class _Turn:
             if pending is not None or self.facts.email_to_confirm is not None
             else None
         )
+        # The fast classifier decides clear cases without a model call (G1: ~0.75 s, p95 ~1.2 s in prod).
+        # Only when nothing is pending: a yes/no depends on the conversation, which it doesn't see.
+        fast: IntentResult | None = None
+        prediction = None
+        if plain is None and pending is None and self.facts.email_to_confirm is None and self.d.fast_intent:
+            prediction = self.d.fast_intent.predict(self.text)
+            fast = decide(prediction, self.text)
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
             if plain is not None:
                 g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)
                 usage, timed_out = None, False
                 s.set(rule="plain yes/no to a pending question")
+            elif fast is not None and prediction is not None:
+                g1, usage, timed_out = fast, None, False
+                s.set(source="fast", model="local classifier", confidence=round(prediction.confidence, 3))
+                _spawn(self._shadow_g1(fast, last_assistant))
             else:
                 g1, usage, timed_out = await classify_intent(
                     self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
@@ -893,6 +907,22 @@ class _Turn:
             return prompts.REFUND_POLICY_QUERY.format(plan=plan)
         words = _PIN.sub(" ", _EMAIL.sub(" ", self.request_text))
         return " ".join(words.split())[:300]
+
+    async def _shadow_g1(self, fast: IntentResult, last_assistant: str | None) -> None:
+        """G1 on a turn the fast classifier already decided, off the critical path: its verdict and whether it
+        agrees go in the trace, so drift is visible in production (same cost as before: G1 ran anyway)."""
+        async with self.tracer.span("guard", "G1 shadow", model=self.d.classifier_model) as s:
+            g1, usage, timed_out = await classify_intent(
+                self.d.llm, self.d.classifier_model, self.text, last_assistant, False
+            )
+            s.set(
+                intent=g1.intent,
+                needs_account=g1.needs_account,
+                needs_kb=g1.needs_kb,
+                timed_out=timed_out,
+                agrees=not timed_out and g1.intent == fast.intent,
+                **_usage_attrs(usage, self.d.pricing),
+            )
 
     def _start_search(self) -> "tuple[asyncio.Task[ToolResult], SessionFacts]":
         """Start a knowledge-base search with the customer's own words, without waiting for it. It runs on a

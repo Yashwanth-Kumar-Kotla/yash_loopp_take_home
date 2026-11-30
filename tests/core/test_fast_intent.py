@@ -1,0 +1,97 @@
+"""Fast intent path: a ~1 ms local classifier decides the clear cases; G1 runs only when it isn't sure, and in
+the background (shadow) when it is, so agreement stays visible in the traces."""
+
+from typing import Any
+
+import asyncpg
+import pytest
+
+from core.orchestrator import prompts
+from core.orchestrator.fast_intent import FastIntent, Prediction, decide
+from core.orchestrator.guards import IntentResult
+from core.orchestrator.run import drain_background
+from tests.core.test_orchestrator import FakeLLM, make_deps, of, text_of, turn
+
+
+class StubFast:
+    def __init__(self, intent: str, confidence: float, account: float = 0.0, kb: float = 0.9) -> None:
+        self.p = Prediction(
+            result=IntentResult(intent=intent, needs_account=account >= 0.5, needs_kb=kb >= 0.3),  # type: ignore[arg-type]
+            confidence=confidence,
+            p_account=account,
+            p_kb=kb,
+        )
+
+    def predict(self, text: str, **_: Any) -> Prediction:
+        return self.p
+
+
+def capture(deps: Any) -> list[Any]:
+    seen: list[Any] = []
+
+    async def sink(sp: Any) -> None:
+        seen.append(sp)
+
+    deps.tracer_sinks = [sink]
+    return seen
+
+
+async def test_confident_in_scope_skips_waiting_for_g1(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["Pro refunds are up to $100 [c1]."], intents=["in_scope+kb"], g1_delay=0.6)
+    deps = make_deps(pool, llm)
+    deps.fast_intent = StubFast("in_scope", 0.95)  # type: ignore[assignment]
+    spans = capture(deps)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How much can I get refunded on the Pro plan?")
+    assert of(ev, "turn_end")[0].latency_ms < 450  # did not wait 0.6 s for G1
+    assert "refunds" in text_of(ev)
+    await drain_background()
+    g1 = [s for s in spans if s.name == "G1"]
+    shadow = [s for s in spans if s.name == "G1 shadow"]
+    assert g1[0].attrs["source"] == "fast" and g1[0].attrs["confidence"] == 0.95
+    assert shadow and shadow[0].attrs["agrees"] is True  # G1 still checked, off the critical path
+
+
+async def test_unsure_falls_back_to_g1(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["x"], intents=["out_of_scope"])
+    deps = make_deps(pool, llm)
+    deps.fast_intent = StubFast("in_scope", 0.55)  # type: ignore[assignment]
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "write me python code to sort a list")
+    assert text_of(ev) == prompts.DECLINE_TEXT  # G1's call, not the classifier's
+
+
+async def test_a_decline_needs_high_confidence(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["Sure, SAML setup goes like this [c1]."], intents=["in_scope+kb"])
+    deps = make_deps(pool, llm)
+    deps.fast_intent = StubFast("out_of_scope", 0.8)  # sure enough to answer, not sure enough to decline
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "need help with saml configuration")
+    assert text_of(ev) != prompts.DECLINE_TEXT
+
+
+@pytest.mark.parametrize(
+    ("text", "account", "kb"),
+    [
+        ("did you refund my order?", True, False),
+        ("what plan am I on", True, False),
+        ("how do I reset my password", False, True),
+        ("can I get a refund on the pro plan", False, True),
+    ],
+)
+def test_rules_back_up_the_flags(text: str, account: bool, kb: bool) -> None:
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=False, needs_kb=False), 0.9, 0.1, 0.1)
+    r = decide(pred, text)
+    assert r is not None
+    assert r.needs_account is account or (account is False and r.needs_account is False)
+    assert r.needs_kb is kb
+
+
+def test_trained_model_loads_and_is_fast() -> None:
+    import time
+
+    m = FastIntent.load()
+    t0 = time.perf_counter()
+    p = m.predict("Please refund my most recent order.")
+    assert (time.perf_counter() - t0) < 0.05
+    assert p.result.intent == "in_scope" and p.result.needs_account
