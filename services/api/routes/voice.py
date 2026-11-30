@@ -9,7 +9,6 @@ from pydantic import BaseModel
 from core.orchestrator.run import Deps
 from services.api import deps as d
 
-AGENT_NAME = "support-agent"
 VOICE_TOKEN_TTL = timedelta(seconds=300)  # spec: max 5 voice minutes per token
 
 router = APIRouter(prefix="/voice", tags=["voice"])
@@ -53,7 +52,9 @@ async def voice_token(
         .with_room_config(
             api.RoomConfiguration(
                 agents=[
-                    api.RoomAgentDispatch(agent_name=AGENT_NAME, metadata=json.dumps({"session_id": sid}))
+                    api.RoomAgentDispatch(
+                        agent_name=s.voice_agent_name, metadata=json.dumps({"session_id": sid})
+                    )
                 ]
             )
         )

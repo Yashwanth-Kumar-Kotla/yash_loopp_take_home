@@ -52,7 +52,7 @@ from core.orchestrator.guards import (
 from core.orchestrator.speech import spoken_dollars, spoken_order_id
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
-from core.tools.gate import latest_pin, missing_credentials, spoken_email, to_cents
+from core.tools.gate import latest_pin, missing_credentials, to_cents
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
@@ -220,6 +220,8 @@ class _Turn:
         self.missing_creds: list[str] = []  # verification refused: the customer hasn't given these yet
         self.verify_failed_left: int | None = None  # verification attempted and didn't match
         self.ticket_id: str | None = None
+        self.request_text = user_text  # what a system search is about (a carried request after a read-back)
+        self.last_char = ""  # last character streamed to the customer this turn
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -411,6 +413,7 @@ class _Turn:
         yield GuardEvent(layer="G1", decision=intent, detail="classifier timeout" if timed_out else None)
 
         # Voice read-back answer: "yes" → verify with the confirmed email; "no" → ask again.
+        carried: str | None = None
         if self.facts.email_to_confirm is not None:
             email, self.facts.email_to_confirm = self.facts.email_to_confirm, None
             if intent == "deny":
@@ -419,6 +422,11 @@ class _Turn:
                 return
             if intent == "affirm":
                 self.facts.email_confirmed = email
+                # The request came in the turn that triggered the read-back ("…PIN 2222. Please refund my most
+                # recent order."). Carry it, so this turn runs its lookups without a model step for each.
+                asked = [m.content for m in self.history if m.role == "user"]
+                if len(asked) >= 2 and _REFUND_REQUEST.search(asked[-2]):
+                    carried = asked[-2]
                 pin = latest_pin("\n".join(m.content for m in self.history if m.role == "user"))
                 if pin:
                     async for ev in self._run_tool(
@@ -439,6 +447,9 @@ class _Turn:
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope"
+        if carried is not None and self.facts.verified_customer_id:
+            self.needs_account = self.needs_kb = True
+            self.request_text = carried
         if self.needs_kb and spec_search is not None and not self.searched:
             # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
             # model step
@@ -467,12 +478,31 @@ class _Turn:
                 prefetch = None
                 self.kb_forced = True
                 self.force_tool = "search_policies"
+        # Already verified and policy is needed but nothing searched yet (e.g. right after a read-back "yes"):
+        # the system searches, overlapping the account lookup below.
+        late_search = (
+            self._start_search()
+            if self.needs_kb and spec_search is None and not self.searched and self.facts.verified_customer_id
+            else None
+        )
         if self.needs_account and self.facts.verified_customer_id:
             if prefetch is not None:  # the speculative step ran without the fresh account data
                 await prefetch.cancel()
                 prefetch = None
             async for ev in self._run_tool("get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"):
                 yield ev
+        if late_search is not None:
+            async for ev in self._run_tool(
+                "search_policies",
+                {"query": self._kb_query()},
+                f"kb_{self.ctx.turn_id[:8]}",
+                precomputed=late_search,
+            ):
+                yield ev
+            if self.escalate_reason or self.ask_verify:
+                async for ev in self._after_tool_stop():
+                    yield ev
+                return
 
         if pending is not None and intent == "affirm":
             async for ev in self._run_tool(
@@ -857,10 +887,10 @@ class _Turn:
         like the policy text (measured: confidence 0.33-0.47, the escalate/verify bands), while the policy
         topic for the customer's plan scores 0.93-0.97. Anything else is searched in the customer's own
         words, without their email or PIN."""
-        if _REFUND_REQUEST.search(self.text):
+        if _REFUND_REQUEST.search(self.request_text):
             plan = f"the {self.facts.tier} plan" if self.facts.tier else "each plan"
             return prompts.REFUND_POLICY_QUERY.format(plan=plan)
-        words = _PIN.sub(" ", _EMAIL.sub(" ", self.text))
+        words = _PIN.sub(" ", _EMAIL.sub(" ", self.request_text))
         return " ".join(words.split())[:300]
 
     def _start_search(self) -> "tuple[asyncio.Task[ToolResult], SessionFacts]":
@@ -941,7 +971,8 @@ class _Turn:
                 },
             )
         )
-        async for ev in self._say(prompts.READBACK_VOICE.format(email=spoken_email(email))):
+        # written on screen; the voice bridge says it as "pro dot priya at example dot com"
+        async for ev in self._say(prompts.READBACK_VOICE.format(email=email)):
             yield ev
 
     def _verify_copy(self) -> str:
@@ -975,6 +1006,8 @@ class _Turn:
     def _token(self, text: str) -> TokenEvent:
         if self.ttft_ms is None:
             self.ttft_ms = int((time.perf_counter() - self.t0) * 1000)
+        if text:
+            self.last_char = text[-1]
         return TokenEvent(text=text)
 
     async def _confirm(self, proposal: PendingAction, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
@@ -988,8 +1021,8 @@ class _Turn:
             copy = prompts.CONFIRM_VOICE.format(action=action)
         else:
             copy = prompts.CONFIRM_TEXT.format(action=proposal.summary)
-        if preamble.strip() and not voice:
-            copy = "\n\n" + copy  # after the model's explanation, which was already streamed
+        if self.last_char and not self.last_char.isspace():  # after words already streamed this turn
+            copy = (" " if voice else "\n\n") + copy
         yield self._token(copy)
         cites = cited_chunks(preamble, self.cite_map)
         if cites:

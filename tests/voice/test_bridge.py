@@ -56,7 +56,7 @@ async def test_yields_only_tokens_and_publishes_all() -> None:
             filler_after_s=10,
         )
     )
-    assert out == ["Refunds ", "take 5 days."]
+    assert "".join(out) == "Refunds take 5 days."  # speech arrives in whole words
     kinds = [e["event"]["type"] for e in pub.sent]
     assert kinds == ["turn_start", "tool_start", "tool_end", "token", "token", "turn_end"]
     assert pub.sent[0]["event"]["text"] == "how long?"
@@ -79,7 +79,8 @@ async def test_filler_after_threshold_when_tool_running() -> None:
             filler_after_s=0.05,
         )
     )
-    assert out == [prompts.FILLER["verify_customer"] + " ", "Hi Priya."]
+    assert out[0] == prompts.FILLER["verify_customer"] + " "
+    assert "".join(out[1:]) == "Hi Priya."
 
 
 async def test_no_filler_when_token_fast() -> None:
@@ -295,3 +296,29 @@ async def test_generic_fillers_vary_between_turns() -> None:
         )
         said.add(out[0].strip())
     assert said == set(prompts.FILLER_GENERIC)
+
+
+async def test_screen_gets_written_email_and_speech_gets_spoken_one() -> None:
+    """Live call: the chat showed "pro dot priya at example dot com". The screen now shows the address as
+    written, and only the audio says it the spoken way, even when the address arrives split across tokens."""
+    rec = Recorder()
+    out = await collect(
+        events_to_speech(
+            scripted(
+                TokenEvent(text="I heard pro."),
+                TokenEvent(text="priya@exam"),
+                TokenEvent(text="ple.com. Is that right? Your reference is RF-9cc58722"),
+                END,
+            ),
+            rec,
+            turn_id="t",
+            user_text="x",
+            idle_filler_after_s=5,
+        )
+    )
+    said = "".join(out)
+    assert said == (
+        "I heard pro dot priya at example dot com. Is that right? Your reference is R F ending in 8 7 2 2"
+    )
+    shown = "".join(e["event"]["text"] for e in rec.sent if e["event"]["type"] == "token")
+    assert shown == "I heard pro.priya@example.com. Is that right? Your reference is RF-9cc58722"

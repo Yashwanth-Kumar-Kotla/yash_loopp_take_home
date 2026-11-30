@@ -33,3 +33,44 @@ def test_spoken_dollars(cents: int, said: str) -> None:
 )
 def test_spoken_order_id(order_id: str, said: str) -> None:
     assert spoken_order_id(order_id) == said
+
+
+from core.orchestrator.speech import speakable, written_emails  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("heard", "shown"),
+    [
+        (
+            "So it's pro dot Priya at example dot com, and my PIN is 2222.",
+            "So it's pro.priya@example.com, and my PIN is 2222.",
+        ),
+        ("ent dot eli at example dot com", "ent.eli@example.com"),
+        ("My email is pro.priya at example.com", "My email is pro.priya@example.com"),
+        ("pro dot expired dot omar at example dot com PIN 4444", "pro.expired.omar@example.com PIN 4444"),
+        ("my email is sam at gmail dot com", "my email is sam@gmail.com"),
+        ("I'm at home right now", "I'm at home right now"),  # no domain: not an email
+        ("look at the order", "look at the order"),
+        ("pro.priya@example.com", "pro.priya@example.com"),  # already written
+        ("My email is pro dot pia.", "My email is pro dot pia."),  # incomplete: left alone
+    ],
+)
+def test_written_emails(heard: str, shown: str) -> None:
+    assert written_emails(heard) == shown
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        (
+            "I heard pro.priya@example.com. Is that right?",
+            "I heard pro dot priya at example dot com. Is that right?",
+        ),
+        ("The refund reference is RF-9cc58722.", "The refund reference is R F ending in 8 7 2 2."),
+        ("Ticket T-1042 is open.", "Ticket T-1042 is open."),
+        ("Your order ORD-1182 is eligible.", "Your order O R D eleven eighty-two is eligible."),
+        ("Nothing to change here.", "Nothing to change here."),
+    ],
+)
+def test_speakable(text: str, said: str) -> None:
+    assert speakable(text) == said

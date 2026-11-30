@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     livekit_url: str = ""
     livekit_api_key: str = ""
     livekit_api_secret: str = ""
+    # Name the voice worker registers under. A local worker uses its own name so LiveKit never sends a local
+    # call to the production worker (which can't see the local database), or the reverse.
+    voice_agent_name: str = "support-agent"
 
     cors_origins: Annotated[list[str], NoDecode] = Field(default_factory=lambda: ["http://localhost:3000"])
     demo_chaos: bool = False

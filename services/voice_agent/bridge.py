@@ -16,6 +16,7 @@ from typing import Any
 from core.memory.store import MemoryStore, StoredMessage
 from core.orchestrator import prompts
 from core.orchestrator.events import AgentEvent
+from core.orchestrator.speech import speakable
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
@@ -58,6 +59,7 @@ async def events_to_speech(
     started = loop.time()
     spoke = filler_done = False
     last_tool: str | None = None
+    held = ""  # the tail of the reply that isn't a whole word yet
     try:
         while True:
             waiting = not spoke and not filler_done
@@ -71,7 +73,7 @@ async def events_to_speech(
                 yield (filler or next(_generic)) + " "
                 continue
             if item is _DONE:
-                return
+                break
             if isinstance(item, Exception):
                 raise item
             ev: AgentEvent = item
@@ -82,10 +84,21 @@ async def events_to_speech(
                 last_tool = ev.name
             elif ev.type == "token":
                 spoke = True
-                yield ev.text
+                # The screen gets the text as written (the event above); speech gets it speakable. Emails and
+                # IDs can arrive split across tokens, so only whole words go to speech.
+                held += ev.text
+                cut = max(held.rfind(" "), held.rfind("\n")) + 1
+                if cut:
+                    piece, held = held[:cut], held[cut:]
+                    yield speakable(piece)
             elif ev.type == "error":
                 spoke = True
+                if held:
+                    yield speakable(held)
+                    held = ""
                 yield ev.user_message
+        if held:
+            yield speakable(held)
     finally:
         # Barge-in or end of turn: cancel the pump, which closes run_turn and runs its cleanup
         # (facts persisted, shielded writes finish in the background).

@@ -35,18 +35,36 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 from core.config.settings import get_settings
 from core.memory.store import SessionBusy
 from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
+from core.orchestrator.speech import written_emails
 from core.pricing import Usage, cost_usd
 from core.tracing.tracer import Tracer, db_sink
 from services.voice_agent.bridge import events_to_speech, record_interruption
 from services.voice_agent.metrics import PendingSpans, to_span
 
 log = logging.getLogger("voice")
-AGENT_NAME = "support-agent"
+AGENT_NAME = get_settings().voice_agent_name
 EVENTS_TOPIC = "agent-events"
 MAX_SESSION_S = 300  # spec: 5 voice minutes per session (cost + free-tier minutes)
 AWAY_HANGUP_S = 45  # after the 15 s "away" nudge → 60 s of silence in total
 
-STT_KEYTERMS = ["Nimbus", "Nimbus Workspace", "example.com", "PIN", "ORD", "refund", "SSO", "Okta"]
+# Live call: "pro dot Priya" was heard as "pro dot pia". The demo names and "dot"/"at" dictation are hinted.
+STT_KEYTERMS = [
+    "Nimbus",
+    "Nimbus Workspace",
+    "example.com",
+    "PIN",
+    "ORD",
+    "refund",
+    "SSO",
+    "Okta",
+    "pro dot priya",
+    "Priya",
+    "ent dot eli",
+    "Eli",
+    "Omar",
+    "dot",
+    "at example dot com",
+]
 
 GREETING = "Hi, this is Nimbus support. How can I help you today?"
 WELCOME_BACK = "I'm here, picking up where we left off. What can I do for you?"
@@ -93,7 +111,9 @@ class SupportAgent(Agent):
         last = next(
             (m for m in reversed(chat_ctx.items) if isinstance(m, llm.ChatMessage) and m.role == "user"), None
         )
-        text = (last.text_content or "").strip() if last is not None else ""
+        # "pro dot Priya at example dot com" → "pro.priya@example.com": what the screen shows and the agent
+        # (credential checks, identity lock) sees. Text-to-speech says it the spoken way again.
+        text = written_emails((last.text_content or "").strip()) if last is not None else ""
         if not text:
             return
         turn_id = str(uuid.uuid4())

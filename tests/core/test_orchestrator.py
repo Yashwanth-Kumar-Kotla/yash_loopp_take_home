@@ -908,7 +908,7 @@ async def test_voice_reads_back_email_before_verifying(pool: asyncpg.Pool) -> No
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
     ev = await turn(deps, sid, "My email is pro.priya@example.com and my PIN is 2222", mode="voice")
-    assert text_of(ev) == prompts.READBACK_VOICE.format(email="pro dot priya at example dot com")
+    assert text_of(ev) == prompts.READBACK_VOICE.format(email="pro.priya@example.com")  # spoken by the bridge
     facts = (await deps.store.load(sid)).facts
     assert facts.verified_customer_id is None and facts.pin_attempts == 0
     ev2 = await turn(deps, sid, "yes", mode="voice")
@@ -1274,3 +1274,27 @@ async def test_weak_search_the_model_chose_still_escalates(pool: asyncpg.Pool) -
     deps.retriever = SequencedRetriever(["escalate", "escalate"])  # type: ignore[assignment]
     await turn(deps, sid, "Can I get a refund in bitcoin?")
     assert [r["reason_code"] for r in await tickets(pool)] == ["low_confidence"]
+
+
+async def test_voice_yes_after_read_back_carries_the_refund_request(pool: asyncpg.Pool) -> None:
+    """Local call: after the read-back "Yes", the model spent a step deciding to look up the account, because
+    the refund request was in the previous turn. The system now carries it over and runs both lookups."""
+    llm = FakeLLM(
+        [VERIFY, ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}, "Found it.")]
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    first = "My email is pro.priya@example.com and my PIN is 2222. Please refund my most recent order."
+    await turn(deps, sid, first, mode="voice")  # → read-back
+    calls_before = llm.calls
+    ev = await turn(deps, sid, "Yes.", mode="voice")
+    assert [e.name for e in of(ev, "tool_start")] == [
+        "verify_customer",
+        "get_account_overview",
+        "search_policies",
+        "issue_refund",
+    ]
+    assert llm.calls - calls_before == 1  # only the proposal step
+    query, tier = deps.retriever.queries[-1]  # type: ignore[attr-defined]
+    assert query.startswith("refund policy for the pro plan") and tier == "pro"
+    assert text_of(ev).startswith("Found it. Just to confirm: refund seventy-nine dollars")

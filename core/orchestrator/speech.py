@@ -1,5 +1,8 @@
 """Text the system speaks itself (not the model): amounts and order IDs said the way a person would, matching
-what the voice prompt asks the model to do ("seventy-nine dollars", "O R D eleven eighty-two")."""
+what the voice prompt asks the model to do ("seventy-nine dollars", "O R D eleven eighty-two").
+Also the two directions for emails: spoken → written for what the customer said, written → spoken for TTS."""
+
+import re
 
 _ONES = (
     "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
@@ -45,3 +48,39 @@ def spoken_order_id(order_id: str) -> str:
             tail = number_words(int(low))
         return f"{letters} {number_words(high)} {tail}"
     return f"{letters} {' '.join(_ONES[int(d)] for d in digits if d.isdigit())}".strip()
+
+
+# "pro dot priya at example dot com" (as speech-to-text writes it) and half-formatted forms like
+# "pro.priya at example.com". The domain must end in a dot-something, so "I'm at home" is left alone.
+_WORD = r"[a-z0-9_+-]+"
+_SPOKEN_EMAIL = re.compile(
+    rf"\b({_WORD}(?:(?:\s+dot\s+|\.){_WORD})*)\s+at\s+({_WORD}(?:(?:\s+dot\s+|\.){_WORD})+)\b", re.IGNORECASE
+)
+_DOT = re.compile(r"\s+dot\s+", re.IGNORECASE)
+_EMAIL = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b", re.IGNORECASE)
+_REFUND_ID = re.compile(r"\bRF-([0-9a-f]{4,})\b", re.IGNORECASE)
+_ORDER_ID = re.compile(r"\bORD-\d+\b", re.IGNORECASE)
+
+
+def written_emails(text: str) -> str:
+    """What the customer SAID → what the screen and the agent should see: "pro dot Priya at example dot com"
+    → "pro.priya@example.com". Anything that isn't a complete address is left as heard."""
+
+    def fix(m: re.Match[str]) -> str:
+        return f"{_DOT.sub('.', m.group(1))}@{_DOT.sub('.', m.group(2))}".lower()
+
+    return _SPOKEN_EMAIL.sub(fix, text)
+
+
+def speakable(text: str) -> str:
+    """What the screen shows → what text-to-speech should say. Emails as "pro dot priya at example dot com",
+    order IDs as "O R D eleven eighty-two", and refund IDs (8 hex characters, unsayable) as "R F ending in
+    8 7 2 2". The screen keeps the written forms."""
+
+    def email(m: re.Match[str]) -> str:
+        local, _, domain = m.group(0).lower().partition("@")
+        return f"{local.replace('.', ' dot ')} at {domain.replace('.', ' dot ')}"
+
+    text = _EMAIL.sub(email, text)
+    text = _ORDER_ID.sub(lambda m: spoken_order_id(m.group(0)), text)
+    return _REFUND_ID.sub(lambda m: "R F ending in " + " ".join(m.group(1)[-4:]), text)

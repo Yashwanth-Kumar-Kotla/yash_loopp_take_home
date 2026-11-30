@@ -30,7 +30,7 @@ async def test_voice_token_grants_room_and_dispatches_agent(pool: asyncpg.Pool) 
     assert claims.video.room_join and claims.video.can_publish and claims.video.can_subscribe
     assert claims.room_config is not None
     agents = list(claims.room_config.agents)
-    assert agents[0].agent_name == "support-agent"
+    assert agents[0].agent_name == Settings(**LK).voice_agent_name  # "support-agent" unless set per machine
     assert json.loads(agents[0].metadata) == {"session_id": sid}
 
 
