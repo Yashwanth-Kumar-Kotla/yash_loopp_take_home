@@ -23,11 +23,13 @@ Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
 # filler timed from the tool's start came too late and the customer spoke into the silence.
 FILLER_AFTER_S = 0.4
-# Live call: no tool had started yet (scope check up to 1.5 s), so no filler played and the customer heard
-# 2-8 s of silence after they stopped talking. Any turn still silent at 0.35 s gets a generic filler: about
-# 0.45 s to first audio after the end-of-turn decision (speech starts ~0.1 s after the text), while replies
-# that start sooner skip it.
-IDLE_FILLER_AFTER_S = 0.35
+# Live calls: with no tool started yet (scope check up to 1.5 s) the customer heard 2-8 s of silence, so a
+# silent turn gets a generic filler. At 0.35 s it played on nearly every turn, quick ones included; 0.6 s
+# covers the slow turns only. Measured from turn start, like FILLER_AFTER_S.
+IDLE_FILLER_AFTER_S = 0.6
+# Turns answered at once with fixed copy (goodbye, thanks, decline, "who are you", handoff): a filler before
+# them is wrong ("Let me check that." → "You're welcome!").
+_NO_FILLER = {"decline", "chitchat", "assistant_identity", "audio_issue", "human_request", "closing"}
 _DONE = object()
 _generic = itertools.cycle(prompts.FILLER_GENERIC)
 
@@ -42,11 +44,17 @@ async def events_to_speech(
     idle_filler_after_s: float = IDLE_FILLER_AFTER_S,
     on_first_speech: Callable[[float, bool], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
-    async def send(event: dict[str, Any]) -> None:
-        with contextlib.suppress(Exception):  # a UI glitch must never break the spoken reply
-            await publish({"turn_id": turn_id, "event": event})
+    # Screen updates go out in order from their own task: speech never waits on the data channel (live call:
+    # a fixed answer waited up to 1.3 s after it was ready while events were delivered to the phone).
+    outbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
-    await send({"type": "turn_start", "text": user_text})
+    async def publisher() -> None:
+        while (event := await outbox.get()) is not None:
+            with contextlib.suppress(Exception):  # a UI glitch must never break the spoken reply
+                await publish({"turn_id": turn_id, "event": event})
+
+    sender = asyncio.create_task(publisher())
+    outbox.put_nowait({"type": "turn_start", "text": user_text})
     queue: asyncio.Queue[Any] = asyncio.Queue()
 
     async def pump() -> None:
@@ -64,16 +72,12 @@ async def events_to_speech(
     spoke = filler_done = False
     last_tool: str | None = None
     held = ""  # the tail of the reply that isn't a whole word yet
-    reported = False
+    metrics: list[asyncio.Task[None]] = []
 
-    async def first_speech(*, filler: bool) -> None:
-        """Time to first audio: the first words, filler or answer, handed to text-to-speech (once)."""
-        nonlocal reported
-        if reported or on_first_speech is None:
-            return
-        reported = True
-        with contextlib.suppress(Exception):  # metrics must never break the spoken reply
-            await on_first_speech((loop.time() - started) * 1000, filler)
+    def first_speech(*, filler: bool) -> None:
+        """Time to first audio (first words handed to text-to-speech): recorded once, in the background."""
+        if on_first_speech is not None and not metrics:
+            metrics.append(asyncio.ensure_future(on_first_speech((loop.time() - started) * 1000, filler)))
 
     try:
         while True:
@@ -85,7 +89,7 @@ async def events_to_speech(
             except TimeoutError:
                 filler_done = True
                 filler = prompts.FILLER.get(last_tool or "") if last_tool else None
-                await first_speech(filler=True)
+                first_speech(filler=True)
                 yield (filler or next(_generic)) + " "
                 continue
             if item is _DONE:
@@ -95,8 +99,10 @@ async def events_to_speech(
             ev: AgentEvent = item
             if ev.type == "span":
                 continue
-            await send(ev.model_dump(mode="json"))
-            if ev.type == "tool_start":
+            outbox.put_nowait(ev.model_dump(mode="json"))
+            if ev.type == "guard" and ev.layer == "G1" and ev.decision in _NO_FILLER:
+                filler_done = True  # answered at once with fixed copy
+            elif ev.type == "tool_start":
                 last_tool = ev.name
             elif ev.type == "token":
                 spoke = True
@@ -106,25 +112,31 @@ async def events_to_speech(
                 cut = max(held.rfind(" "), held.rfind("\n")) + 1
                 if cut:
                     piece, held = held[:cut], held[cut:]
-                    await first_speech(filler=False)
+                    first_speech(filler=False)
                     yield speakable(piece)
             elif ev.type == "error":
                 spoke = True
                 if held:
-                    await first_speech(filler=False)
+                    first_speech(filler=False)
                     yield speakable(held)
                     held = ""
-                await first_speech(filler=False)
+                first_speech(filler=False)
                 yield ev.user_message
         if held:
-            await first_speech(filler=False)
+            first_speech(filler=False)
             yield speakable(held)
     finally:
         # Barge-in or end of turn: cancel the pump, which closes run_turn and runs its cleanup
-        # (facts persisted, shielded writes finish in the background).
+        # (facts persisted, shielded writes finish in the background). Pending screen updates still go out.
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
+        outbox.put_nowait(None)
+        with contextlib.suppress(asyncio.TimeoutError, Exception):
+            await asyncio.wait_for(asyncio.shield(sender), 2.0)
+        for m in metrics:
+            with contextlib.suppress(Exception):
+                await m
 
 
 async def record_interruption(store: MemoryStore, session_id: str, turn_id: str, spoken_text: str) -> None:

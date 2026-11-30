@@ -47,17 +47,18 @@ from core.orchestrator.guards import (
     check_grounding,
     cited_chunks,
     classify_intent,
+    closing,
     has_citation,
     plain_yes_no,
 )
 from core.orchestrator.speech import spoken_dollars, spoken_order_id
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
-from core.tools.gate import latest_pin, missing_credentials, to_cents
+from core.tools.gate import to_cents
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
-from core.tracing.tracer import Span, SpanSink, Tracer, queue_sink
+from core.tracing.tracer import Span, SpanSink, Tracer, drain_writes, queue_sink
 
 Mode = Literal["text", "voice"]
 MAX_STEPS = 6
@@ -98,9 +99,10 @@ def background_tasks() -> set[asyncio.Task[Any]]:
 
 
 async def drain_background() -> None:
-    """Await in-flight background work (tests, graceful shutdown)."""
+    """Await in-flight background work (tests, graceful shutdown), including span writes."""
     while _BACKGROUND:
         await asyncio.gather(*list(_BACKGROUND), return_exceptions=True)
+    await drain_writes()
 
 
 class AgentLLM(Protocol):
@@ -232,8 +234,9 @@ class _Turn:
         self.identity_locked = False
         self.missing_creds: list[str] = []  # verification refused: the customer hasn't given these yet
         self.verify_failed_left: int | None = None  # verification attempted and didn't match
+        self.failed_email: str | None = None  # the email that didn't match (said back in voice)
         self.ticket_id: str | None = None
-        self.request_text = user_text  # what a system search is about (a carried request after a read-back)
+        self.request_text = user_text  # what a system search is about
         self.last_char = ""  # last character streamed to the customer this turn
 
     # ------------------------------------------------------------------ lifecycle
@@ -340,6 +343,22 @@ class _Turn:
                     yield ev
                 return
 
+        # A plain goodbye or thanks: fixed reply at once, no classifier or model call. Not while a yes/no is
+        # pending ("ok thanks" might be the yes).
+        bye = closing(self.text) if pending is None else None
+        if bye is not None:
+            yield GuardEvent(layer="G1", decision="closing")
+            voice = self.mode == "voice"
+            reply = {
+                ("bye", False): prompts.GOODBYE_TEXT,
+                ("bye", True): prompts.GOODBYE_VOICE,
+                ("thanks", False): prompts.THANKS_TEXT,
+                ("thanks", True): prompts.THANKS_VOICE,
+            }[(bye, voice)]
+            async for ev in self._say(reply):
+                yield ev
+            return
+
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )
@@ -351,12 +370,7 @@ class _Turn:
         # or when a yes/no is pending.
         gave_credentials = not self.facts.verified_customer_id and bool(_EMAIL.search(self.text))
         spec_search: tuple[asyncio.Task[ToolResult], SessionFacts] | None = None
-        if (
-            pending is None
-            and self.facts.email_to_confirm is None
-            and not gave_credentials
-            and len(self.text.split()) >= 2
-        ):
+        if pending is None and not gave_credentials and len(self.text.split()) >= 2:
             spec_search = self._start_search()
         # Latency: while G1 classifies, start the main model's first step speculatively. Skipped when an
         # action awaits confirmation (the affirm/deny outcome must be in the model's context).
@@ -371,7 +385,6 @@ class _Turn:
             )
             if self.d.parallel_g1
             and pending is None
-            and self.facts.email_to_confirm is None
             # Demo chaos: an armed model failure must hit a step the customer sees. A speculative step would
             # use it up and then be discarded for a policy question, so the 429 / timeout never showed.
             and not (self.chaos.rate_limit_next or self.chaos.llm_timeout_next)
@@ -379,16 +392,12 @@ class _Turn:
         )
         # A plain "yes"/"no" to a pending question needs no classifier (live traces: ~0.75 s to label "yes").
         # Anything more than that ("yes but only $50") still goes to G1.
-        plain = (
-            plain_yes_no(self.text)
-            if pending is not None or self.facts.email_to_confirm is not None
-            else None
-        )
+        plain = plain_yes_no(self.text) if pending is not None else None
         # The fast classifier decides clear cases without a model call (G1: ~0.75 s, p95 ~1.2 s in prod).
         # Only when nothing is pending: a yes/no depends on the conversation, which it doesn't see.
         fast: IntentResult | None = None
         prediction = None
-        if plain is None and pending is None and self.facts.email_to_confirm is None and self.d.fast_intent:
+        if plain is None and pending is None and self.d.fast_intent:
             prediction = self.d.fast_intent.predict(self.text)
             fast = decide(prediction, self.text, has_context=last_assistant is not None)
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
@@ -441,32 +450,6 @@ class _Turn:
             return
         yield GuardEvent(layer="G1", decision=intent, detail="classifier timeout" if timed_out else None)
 
-        # Voice read-back answer: "yes" → verify with the confirmed email; "no" → ask again.
-        carried: str | None = None
-        if self.facts.email_to_confirm is not None:
-            email, self.facts.email_to_confirm = self.facts.email_to_confirm, None
-            if intent == "deny":
-                async for ev in self._say(prompts.READBACK_REJECTED_VOICE):
-                    yield ev
-                return
-            if intent == "affirm":
-                self.facts.email_confirmed = email
-                # The request came in the turn that triggered the read-back ("…PIN 2222. Please refund my most
-                # recent order."). Carry it, so this turn runs its lookups without a model step for each.
-                asked = [m.content for m in self.history if m.role == "user"]
-                if len(asked) >= 2 and _REFUND_REQUEST.search(asked[-2]):
-                    carried = asked[-2]
-                pin = latest_pin("\n".join(m.content for m in self.history if m.role == "user"))
-                if pin:
-                    async for ev in self._run_tool(
-                        "verify_customer", {"email": email, "pin": pin}, f"readback_{self.ctx.turn_id[:8]}"
-                    ):
-                        yield ev
-                    if self.escalate_reason:  # 3rd failed PIN
-                        async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
-                            yield ev
-                        return
-
         if intent == "human_request":
             async for ev in self._escalate("customer_request", f"Customer asked for a human: {self.text}"):
                 yield ev
@@ -476,9 +459,6 @@ class _Turn:
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope"
-        if carried is not None and self.facts.verified_customer_id:
-            self.needs_account = self.needs_kb = True
-            self.request_text = carried
         if self.needs_kb and spec_search is not None and not self.searched:
             # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
             # model step
@@ -623,10 +603,6 @@ class _Turn:
                     args = json.loads(call_args or "{}")
                 except json.JSONDecodeError:
                     args = {"__unparseable__": call_args}
-                if call_name == "verify_customer" and self._needs_readback(args):
-                    async for ev in self._readback(args, call_id or f"call_{step}", preamble=text):
-                        yield ev
-                    return
                 async for ev in self._run_tool(call_name, args, call_id or f"call_{step}", preamble=text):
                     yield ev
                 if self.escalate_reason:
@@ -654,6 +630,12 @@ class _Turn:
                     async for ev in self._say(
                         prompts.IDENTITY_LOCKED_VOICE if voice else prompts.IDENTITY_LOCKED_TEXT
                     ):
+                        yield ev
+                    return
+                failed = call_name == "verify_customer" and self.verify_failed_left is not None
+                if failed and self.mode == "voice":
+                    # no read-back before verifying: a mismatch says which email it heard, so it can be fixed
+                    async for ev in self._say(self._verify_copy()):
                         yield ev
                     return
                 if call_name == "verify_customer" and self.facts.verified_customer_id:
@@ -854,6 +836,7 @@ class _Turn:
         elif code == "verification_failed":
             self.missing_creds = []
             self.verify_failed_left = max(0, 3 - self.facts.pin_attempts)
+            self.failed_email = str(args.get("email", "")).lower()
         elif name == "verify_customer" and result.ok:
             self.missing_creds, self.verify_failed_left = [], None
         if name == "search_policies" and result.ok and result.data:
@@ -874,7 +857,10 @@ class _Turn:
             elif band == "escalate":
                 self.escalate_reason = "low_confidence"
             elif band == "verify":
-                self.needs_g3 = True
+                # The grounding check holds the whole answer until it passes (3.6-4.5 s of silence in voice
+                # calls). Chat keeps it; voice relies on the similarity threshold, which the brief allows
+                # ("an explicit similarity threshold and/or a secondary verification check").
+                self.needs_g3 = self.mode == "text"
         if name == "create_escalation_ticket" and result.ok and result.data:
             self.ticket_id = result.data["ticket_id"]
             yield EscalatedEvent(ticket_id=result.data["ticket_id"], reason_code=result.data["reason_code"])
@@ -976,52 +962,6 @@ class _Turn:
         async for ev in self._say(prompts.VERIFY_FOR_PLAN_VOICE if voice else prompts.VERIFY_FOR_PLAN_TEXT):
             yield ev
 
-    def _needs_readback(self, args: dict[str, Any]) -> bool:
-        """Voice only: verify an email only after reading it back and hearing "yes" (speech-to-text often
-        mishears emails). Skipped when the customer hasn't actually given the credentials (provenance error
-        is clearer) or already confirmed this email."""
-        if self.mode != "voice" or not isinstance(args.get("email"), str) or "@" not in args["email"]:
-            return False
-        said = "\n".join(m.content for m in self.history if m.role == "user")
-        if missing_credentials(args["email"], str(args.get("pin", "")), session_text=said):
-            return False
-        return str(args["email"]).lower() != (self.facts.email_confirmed or "").lower()
-
-    async def _readback(
-        self, args: dict[str, Any], call_id: str, *, preamble: str
-    ) -> AsyncGenerator[AgentEvent, None]:
-        email = str(args["email"]).lower()
-        self.facts.email_to_confirm = email
-        yield GuardEvent(
-            layer="G5", decision="needs_email_confirmation", detail="voice read-back before verifying"
-        )
-        # keep the tool-call history valid for the model; the PIN stays in the customer's message (unused)
-        await self._persist(
-            StoredMessage(
-                role="assistant",
-                mode=self.mode,
-                content=preamble.strip(),
-                tool_name="verify_customer",
-                tool_call_id=call_id,
-                tool_args={"email": email, "pin": "****"},
-            )
-        )
-        await self._persist(
-            StoredMessage(
-                role="tool",
-                mode=self.mode,
-                tool_name="verify_customer",
-                tool_call_id=call_id,
-                tool_result={
-                    "ok": False,
-                    "error": {"code": "needs_email_confirmation", "message": "Read the email back first."},
-                },
-            )
-        )
-        # written on screen; the voice bridge says it as "pro dot priya at example dot com"
-        async for ev in self._say(prompts.READBACK_VOICE.format(email=email)):
-            yield ev
-
     def _verify_copy(self) -> str:
         """Say exactly why we can't answer yet: missing credential, failed match, or not verified."""
         voice = self.mode == "voice"
@@ -1031,7 +971,7 @@ class _Turn:
             return tpl.format(what=what)
         if self.verify_failed_left is not None:
             tpl = prompts.VERIFY_FAILED_VOICE if voice else prompts.VERIFY_FAILED_TEXT
-            return tpl.format(left=self.verify_failed_left)
+            return tpl.format(left=self.verify_failed_left, email=self.failed_email or "that email")
         return prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT
 
     def _escalation_summary(self) -> str:

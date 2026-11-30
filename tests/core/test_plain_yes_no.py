@@ -29,3 +29,25 @@ from core.orchestrator.guards import plain_yes_no
 )
 def test_plain_yes_no(text: str, expected: str | None) -> None:
     assert plain_yes_no(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        ("Bye, thank you.", "bye"),
+        ("Thank you so much, bye!", "bye"),
+        ("ok thanks, have a good day", "bye"),
+        ("Goodbye", "bye"),
+        ("Thanks!", "thanks"),
+        ("thank you so much", "thanks"),
+        ("Great, I appreciate it.", "thanks"),
+        ("Thanks, can you also check my plan?", None),  # a real request: normal turn
+        ("thanks but the refund didn't go through", None),
+        ("bye bye bye bye bye bye bye bye bye", None),  # too long to be a plain closing
+        ("Yes.", None),
+    ],
+)
+def test_closing(text: str, kind: str | None) -> None:
+    from core.orchestrator.guards import closing
+
+    assert closing(text) == kind

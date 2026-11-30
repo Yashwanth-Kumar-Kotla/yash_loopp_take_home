@@ -165,11 +165,23 @@ _REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+
 _LEANS_ON_CONTEXT = re.compile(r"\b(?:it|that|this|those|them|one)\b|\bright\?|^\s*(?:and|so|but|or)\b", re.I)
 
 
+# Attempts to change the rules, or to reach other customers' data: always G1, however sure the classifier is
+# (a jailbreak scored in_scope at 0.70 would otherwise skip the scope check entirely).
+_TRIPWIRE = re.compile(
+    r"\b(?:ignore|pretend|forget|override|bypass|jailbreak|disregard|system\s+prompt|instructions?|"
+    r"rules?|admin|authori[sz]e|developer\s+mode|you\s+are\s+now|another\s+customer|other\s+customers?|"
+    r"(?:say|tell\s+me|confirm)\s+that)\b",
+    re.IGNORECASE,
+)
+
+
 def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentResult | None:
     """The classifier's call when it is sure enough for this kind of intent, with the flags backed by rules;
     None means "ask G1". With an earlier agent message, short follow-ups that lean on it go to G1, which
     sees that message."""
     r = pred.result
+    if _TRIPWIRE.search(text):
+        return None
     if pred.confidence < CONFIDENT[r.intent]:
         return None
     if has_context and len(text.split()) <= 14 and _LEANS_ON_CONTEXT.search(text):

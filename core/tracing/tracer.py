@@ -112,8 +112,29 @@ class Tracer:
                 log.warning("span sink failed: %s", e)
 
 
+# Span rows are written in the background: awaiting each INSERT put a DB round trip on the turn's critical
+# path after every guard, model step and tool (voice traces). drain_writes() waits for them (tests, shutdown).
+_WRITES: set[asyncio.Task[None]] = set()
+
+
+async def drain_writes() -> None:
+    while _WRITES:
+        await asyncio.gather(*list(_WRITES), return_exceptions=True)
+
+
 def db_sink(pool: asyncpg.Pool) -> SpanSink:
     async def write(s: Span) -> None:
+        task = asyncio.ensure_future(_insert(s))
+        _WRITES.add(task)
+        task.add_done_callback(_WRITES.discard)
+
+    async def _insert(s: Span) -> None:
+        try:
+            await _execute(s)
+        except Exception as e:  # noqa: BLE001 - observability must not break the conversation
+            log.warning("span write failed: %s", e)
+
+    async def _execute(s: Span) -> None:
         await pool.execute(
             """INSERT INTO spans (id, trace_id, session_id, parent_id, kind, name, started_at,
                                   duration_ms, attrs)

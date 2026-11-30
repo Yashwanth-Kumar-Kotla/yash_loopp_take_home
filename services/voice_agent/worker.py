@@ -208,7 +208,9 @@ def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
         tts=cartesia.TTS(model="sonic-3"),
         turn_handling=TurnHandlingOptions(
             turn_detection=turn_detector,  # end-of-turn model: words, not just silence
-            endpointing={"mode": "fixed", "min_delay": 0.4, "max_delay": 3.0},
+            # 0.3 s: the end-of-turn model still holds back on unfinished sentences, and a pause mid-email
+            # or mid-PIN is joined with the rest (bridge.customer_turn)
+            endpointing={"mode": "fixed", "min_delay": 0.3, "max_delay": 3.0},
             interruption={
                 "enabled": True,
                 "mode": "vad",  # self-contained barge-in detection (no extra hosted service)

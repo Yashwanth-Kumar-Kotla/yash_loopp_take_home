@@ -67,6 +67,56 @@ def plain_yes_no(text: str) -> Literal["affirm", "deny"] | None:
     return "affirm" if yes else "deny"
 
 
+# A plain goodbye or thanks: answered at once with fixed copy (live call: "Bye, thank you." took ~1.7 s and
+# the filler said "Let me check that." first). Only these words, at most 8 of them; anything more is a turn.
+_CLOSING_WORDS = {
+    "thanks",
+    "thank",
+    "you",
+    "so",
+    "much",
+    "bye",
+    "goodbye",
+    "cheers",
+    "ok",
+    "okay",
+    "great",
+    "perfect",
+    "awesome",
+    "that's",
+    "all",
+    "have",
+    "a",
+    "good",
+    "nice",
+    "day",
+    "night",
+    "one",
+    "appreciate",
+    "it",
+    "i",
+    "really",
+    "alright",
+    "cool",
+    "for",
+    "your",
+    "help",
+    "the",
+    "then",
+}
+_BYE = {"bye", "goodbye"}
+_THANKS = {"thanks", "thank", "appreciate", "cheers"}
+
+
+def closing(text: str) -> Literal["bye", "thanks"] | None:
+    words = re.sub(r"[.,!?]", " ", text.lower().replace("\u2019", "'")).split()
+    if not words or len(words) > 8 or not set(words) <= _CLOSING_WORDS:
+        return None
+    if set(words) & _BYE or ("that's" in words and "all" in words) or {"good", "day"} <= set(words):
+        return "bye"
+    return "thanks" if set(words) & _THANKS else None
+
+
 # Production: G1 p50 0.71 s, p95 1.50 s (= the timeout). The tail is single slow requests, so a second,
 # identical request after HEDGE_AFTER_S usually answers first (standard request hedging). Costs one extra
 # ~$0.0003 call on the slowest ~third of turns.

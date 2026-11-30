@@ -48,8 +48,6 @@ REPAIR_VOICE = (
     "keep the same conversation."
 )
 
-READBACK_VOICE = "I heard {email}. Is that right?"
-READBACK_REJECTED_VOICE = "Okay, let's try again. Please say your account email and four-digit PIN."
 
 VERIFY_FOR_ACCOUNT_TEXT = (
     "I can check that, but I need to verify your identity first. Please share your account email and 4-digit "
@@ -71,9 +69,11 @@ VERIFY_FAILED_TEXT = (
     "That email and PIN didn't match our records ({left} attempt(s) left). Please check them and send your "
     "account email and 4-digit support PIN together in one message."
 )
+# Voice verifies straight away; a mismatch says which email it heard, so a misheard address can be fixed
+# (instead of reading every email back first, which cost a full extra turn).
 VERIFY_FAILED_VOICE = (
-    "That email and PIN didn't match, {left} attempts left. Please say your account email and four-digit PIN "
-    "together."
+    "That email and PIN didn't match. I heard {email}. If that's not right, say your email again; otherwise "
+    "check your four-digit PIN. {left} attempts left."
 )
 
 IDENTITY_LOCKED_TEXT = (
@@ -160,8 +160,8 @@ like "O R D eleven eighty-two". Don't read refund IDs (RF-…) aloud: say the re
 reference is on their screen. Before calling issue_refund, say at most ONE short sentence (the order and the \
 amount), because the system then reads the exact proposal and asks for the yes.
 When the customer gives an email and PIN, call verify_customer right away with the email written normally \
-(pro.priya@example.com). Don't read the email back yourself: the system reads it back and waits for their \
-yes before it verifies. Never guess an email from a name; ask for it."""
+(pro.priya@example.com). Don't read the email back yourself: if it doesn't match, the system tells them \
+which email it heard. Never guess an email from a name; ask for it."""
 
 
 def system_prompt(mode: str) -> str:
@@ -194,6 +194,12 @@ def facts_note(facts: SessionFacts, summary: str) -> str:
 # request's own words at 0.33-0.47 (measured). {plan} is "the pro plan" or "each plan".
 REFUND_POLICY_QUERY = "refund policy for {plan}: refund limits, time window and eligibility"
 REFUND_POLICY_PLANS = ("the free plan", "the pro plan", "the enterprise plan", "each plan")
+
+# A plain goodbye or thanks (no model call).
+GOODBYE_TEXT = "You're welcome! Have a great day."
+GOODBYE_VOICE = "You're welcome. Have a great day!"
+THANKS_TEXT = "You're welcome! Is there anything else I can help with?"
+THANKS_VOICE = "You're welcome. Anything else I can help with?"
 
 # Asked by the system right after a refund or account change becomes a proposal (no model step). {action} is
 # the gate's own description, e.g. "Refund $79.00 on order ORD-1182".

@@ -92,12 +92,13 @@ async def test_queue_sink_receives_span() -> None:
 
 
 async def test_db_sink_writes_redacted_span(pool) -> None:  # type: ignore[no-untyped-def]
-    from core.tracing.tracer import db_sink
+    from core.tracing.tracer import db_sink, drain_writes
 
     sid = str(await pool.fetchval("INSERT INTO sessions DEFAULT VALUES RETURNING id"))
     t = Tracer(session_id=sid, trace_id="turn-9", sinks=[db_sink(pool)])
     async with t.span("tool", "verify_customer", args={"email": "a.b@example.com", "pin": "1234"}):
         pass
+    await drain_writes()  # written in the background, off the turn's critical path
     row = await pool.fetchrow("SELECT kind, name, attrs FROM spans WHERE trace_id = 'turn-9'")
     assert (row["kind"], row["name"]) == ("tool", "verify_customer")
     assert row["attrs"]["args"] == {"email": "a***@example.com"}

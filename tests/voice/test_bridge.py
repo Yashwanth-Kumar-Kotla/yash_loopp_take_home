@@ -362,7 +362,52 @@ async def test_first_speech_is_reported_once_with_whether_it_was_a_filler() -> N
     assert len(seen) == 1 and seen[0][1] is True and 20 <= seen[0][0] < 90
 
 
-def test_generic_filler_comes_at_a_third_of_a_second() -> None:
+def test_generic_filler_covers_slow_turns_only() -> None:
+    """At 0.35 s the filler played on nearly every turn; it is for slow ones."""
     from services.voice_agent.bridge import IDLE_FILLER_AFTER_S
 
-    assert IDLE_FILLER_AFTER_S == 0.35
+    assert IDLE_FILLER_AFTER_S == 0.6
+
+
+async def test_no_filler_before_a_fixed_answer() -> None:
+    """Live call: "Bye, thank you." → "Let me check that." → "You're welcome!". Once G1 has said the turn
+    gets a fixed answer, no filler plays even if that answer is slow to arrive."""
+    from core.orchestrator.events import GuardEvent
+
+    out = await collect(
+        events_to_speech(
+            scripted(
+                GuardEvent(layer="G1", decision="chitchat"), 0.15, TokenEvent(text="You're welcome!"), END
+            ),
+            Recorder(),
+            turn_id="t",
+            user_text="Bye, thank you.",
+            idle_filler_after_s=0.05,
+        )
+    )
+    assert "".join(out) == "You're welcome!"
+
+
+async def test_speech_does_not_wait_for_screen_updates() -> None:
+    """Live call: a fixed answer waited up to 1.3 s after it was ready while events reached the phone."""
+
+    class SlowPhone(Recorder):
+        async def __call__(self, envelope: dict[str, Any]) -> None:
+            await asyncio.sleep(0.2)  # a slow data channel
+            await super().__call__(envelope)
+
+    phone = SlowPhone()
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    speech = events_to_speech(
+        scripted(ToolStartEvent(name="search_policies", label="S"), TokenEvent(text="Hi. "), END),
+        phone,
+        turn_id="t",
+        user_text="x",
+        idle_filler_after_s=5,
+    )
+    first = await speech.__anext__()
+    assert first == "Hi. " and loop.time() - t0 < 0.1  # not 3 x 0.2 s of screen updates
+    async for _ in speech:
+        pass
+    assert [e["event"]["type"] for e in phone.sent] == ["turn_start", "tool_start", "token", "turn_end"]

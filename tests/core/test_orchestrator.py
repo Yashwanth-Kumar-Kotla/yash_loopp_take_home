@@ -288,11 +288,11 @@ async def test_abusive_gets_firm_decline_no_ticket(pool: asyncpg.Pool) -> None:
 
 
 async def test_chitchat_no_tools_no_ticket(pool: asyncpg.Pool) -> None:
-    llm = FakeLLM(["You're welcome! Anything else I can help with?"], intents=["chitchat"])
+    llm = FakeLLM(["I'm doing well, thanks! How can I help?"], intents=["chitchat"])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
-    ev = await turn(deps, sid, "thanks!")
-    assert "welcome" in text_of(ev)
+    ev = await turn(deps, sid, "hey, how are you doing today?")  # plain thanks/bye get fixed copy instead
+    assert "doing well" in text_of(ev)
     assert llm.tools_offered == [None]
     assert await tickets(pool) == []
 
@@ -903,31 +903,6 @@ async def test_policy_answer_with_retrieval_is_not_forced(pool: asyncpg.Pool) ->
     assert llm.forced == []
 
 
-async def test_voice_reads_back_email_before_verifying(pool: asyncpg.Pool) -> None:
-    llm = FakeLLM([VERIFY, "You're verified, Priya."], intents=["in_scope", "affirm"])
-    deps = make_deps(pool, llm)
-    sid = await deps.store.create_session()
-    ev = await turn(deps, sid, "My email is pro.priya@example.com and my PIN is 2222", mode="voice")
-    assert text_of(ev) == prompts.READBACK_VOICE.format(email="pro.priya@example.com")  # spoken by the bridge
-    facts = (await deps.store.load(sid)).facts
-    assert facts.verified_customer_id is None and facts.pin_attempts == 0
-    ev2 = await turn(deps, sid, "yes", mode="voice")
-    assert of(ev2, "tool_end")[0].name == "verify_customer" and of(ev2, "tool_end")[0].ok
-    assert (await deps.store.load(sid)).facts.verified_customer_id == "CUS-002"
-    rows = await pool.fetch("SELECT content FROM messages WHERE session_id = $1::uuid AND role = 'user'", sid)
-    assert all("2222" not in r["content"] for r in rows)  # scrubbed once actually used
-
-
-async def test_voice_readback_rejected_asks_again(pool: asyncpg.Pool) -> None:
-    llm = FakeLLM([VERIFY], intents=["in_scope", "deny"])
-    deps = make_deps(pool, llm)
-    sid = await deps.store.create_session()
-    await turn(deps, sid, "My email is pro.priya@example.com and my PIN is 2222", mode="voice")
-    ev = await turn(deps, sid, "no, that's wrong", mode="voice")
-    assert text_of(ev) == prompts.READBACK_REJECTED_VOICE
-    assert (await deps.store.load(sid)).facts.email_to_confirm is None
-
-
 async def test_text_mode_has_no_readback(pool: asyncpg.Pool) -> None:
     llm = FakeLLM([VERIFY, "Verified."])
     deps = make_deps(pool, llm)
@@ -1276,30 +1251,6 @@ async def test_weak_search_the_model_chose_still_escalates(pool: asyncpg.Pool) -
     assert [r["reason_code"] for r in await tickets(pool)] == ["low_confidence"]
 
 
-async def test_voice_yes_after_read_back_carries_the_refund_request(pool: asyncpg.Pool) -> None:
-    """Local call: after the read-back "Yes", the model spent a step deciding to look up the account, because
-    the refund request was in the previous turn. The system now carries it over and runs both lookups."""
-    llm = FakeLLM(
-        [VERIFY, ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}, "Found it.")]
-    )
-    deps = make_deps(pool, llm)
-    sid = await deps.store.create_session()
-    first = "My email is pro.priya@example.com and my PIN is 2222. Please refund my most recent order."
-    await turn(deps, sid, first, mode="voice")  # → read-back
-    calls_before = llm.calls
-    ev = await turn(deps, sid, "Yes.", mode="voice")
-    assert [e.name for e in of(ev, "tool_start")] == [
-        "verify_customer",
-        "get_account_overview",
-        "search_policies",
-        "issue_refund",
-    ]
-    assert llm.calls - calls_before == 1  # only the proposal step
-    query, tier = deps.retriever.queries[-1]  # type: ignore[attr-defined]
-    assert query.startswith("refund policy for the pro plan") and tier == "pro"
-    assert text_of(ev).startswith("Found it. Just to confirm: refund seventy-nine dollars")
-
-
 async def test_discarding_the_speculative_step_does_not_wait_for_its_stream_to_close(
     pool: asyncpg.Pool,
 ) -> None:
@@ -1391,3 +1342,57 @@ async def test_a_read_that_recovers_on_retry_says_so_on_the_step(pool: asyncpg.P
     ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
     end = of(ev, "tool_end")[0]
     assert end.ok and "recovered on retry" in end.summary
+
+
+@pytest.mark.parametrize("mode", ["text", "voice"])
+async def test_goodbye_gets_an_instant_fixed_reply(pool: asyncpg.Pool, mode: str) -> None:
+    """Live call: "Bye, thank you." took ~1.7 s (G1, then a model step) and the filler said "Let me check
+    that." first. A plain goodbye or thanks is answered at once, with no classifier and no model call."""
+    llm = FakeLLM(["should never be used"], g1_delay=1.0)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "Bye, thank you.", mode=mode)
+    assert text_of(ev) == (prompts.GOODBYE_VOICE if mode == "voice" else prompts.GOODBYE_TEXT)
+    assert llm.calls == 0
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["closing"]
+    assert of(ev, "turn_end")[0].latency_ms < 200
+
+
+async def test_voice_verifies_straight_away_and_finishes_the_refund_in_one_turn(pool: asyncpg.Pool) -> None:
+    """Reading every email back first cost a full extra turn (~2 s). Voice now verifies at once; the account
+    lookup and policy search run without model steps and the proposal is confirmed in the same turn."""
+    llm = FakeLLM(
+        [VERIFY, ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}, "Found it.")],
+        intents=["in_scope+account+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    text = "My email is pro.priya@example.com and my PIN is 2222. Please refund my most recent order."
+    ev = await turn(deps, sid, text, mode="voice")
+    assert [e.name for e in of(ev, "tool_start")] == [
+        "verify_customer",
+        "get_account_overview",
+        "search_policies",
+        "issue_refund",
+    ]
+    assert llm.calls == 2  # the verify step and the proposal step
+    assert text_of(ev).startswith("Found it. Just to confirm: refund seventy-nine dollars")
+
+
+async def test_voice_failed_match_says_which_email_it_heard(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([("verify_customer", {"email": "pro.pia@example.com", "pin": "2222"})])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "My email is pro.pia@example.com and my PIN is 2222.", mode="voice")
+    assert text_of(ev) == prompts.VERIFY_FAILED_VOICE.format(email="pro.pia@example.com", left=2)
+
+
+@pytest.mark.parametrize(("mode", "g3"), [("text", True), ("voice", False)])
+async def test_grounding_check_runs_in_chat_only(pool: asyncpg.Pool, mode: str, g3: bool) -> None:
+    """In voice the grounding check held the whole answer for 3.6-4.5 s; voice relies on the threshold."""
+    llm = FakeLLM([("search_policies", {"query": "refunds"}), "Pro refunds are up to $100 [c1]."])
+    deps = make_deps(pool, llm, band="verify")
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How do refunds work on Pro?", mode=mode)
+    assert any(g.layer == "G3" for g in of(ev, "guard")) is g3
+    assert "$100" in text_of(ev)
