@@ -122,8 +122,11 @@ reveal account data before verification succeeds.
 2. Only state policy facts that appear in search_policies results in this conversation. Never invent \
 amounts, limits, dates or procedures. If the results don't cover the question, say so.
 3. For refunds: verify → get_account_overview → search_policies (refund policy) → propose the exact amount \
-and order with issue_refund. The first issue_refund call only creates a proposal: ask the customer to \
-confirm. The system executes it when they say yes.
+and order with issue_refund. When the customer asked for a refund and the policy allows it, call \
+issue_refund in that same turn: the first call only creates a proposal and never moves money, so do not \
+ask whether they want a proposal first. In the same message, BEFORE the call, write one or two short \
+sentences on what you found: the order, the amount and why policy allows it, with its citation. Don't ask \
+for confirmation yourself: the system shows the exact proposal and asks for the yes, and executes it then.
 4. Never claim an action happened unless the tool returned ok. Quote refund IDs and ticket IDs exactly.
    Questions about this customer's account (orders, refunds, plan, contract, tickets) are answered ONLY from \
 get_account_overview results returned in THIS turn, never from memory, earlier messages or the summary. If \
@@ -178,6 +181,16 @@ def facts_note(facts: SessionFacts, summary: str) -> str:
     return "\n".join(lines)
 
 
+# What the system searches for a refund REQUEST: the policy topic retrieves at 0.93-0.97 confidence, the
+# request's own words at 0.33-0.47 (measured). {plan} is "the pro plan" or "each plan".
+REFUND_POLICY_QUERY = "refund policy for {plan}: refund limits, time window and eligibility"
+REFUND_POLICY_PLANS = ("the free plan", "the pro plan", "the enterprise plan", "each plan")
+
+# Asked by the system right after a refund or account change becomes a proposal (no model step). {action} is
+# the gate's own description, e.g. "Refund $79.00 on order ORD-1182".
+CONFIRM_TEXT = "To confirm: **{action}**. Reply **yes** to go ahead, or **no** to cancel."
+CONFIRM_VOICE = "Just to confirm: {action}. Should I go ahead?"
+
 # ---------- guard prompts ----------
 
 G1_PROMPT = """You classify the customer's latest message for the Nimbus Workspace support assistant. Return three \
@@ -206,16 +219,22 @@ it ("who made you?", "what model are you?") are out_of_scope, never assistant_id
 2) needs_account: does answering require looking up THIS customer's own records or status?
 - true: their specific orders or refunds ("did you refund my order", "is it refunded", "you refunded it, \
 right?"), their current plan/tier or what it includes ("what plan am I on", "what does my plan include"), their \
-contract status ("is my contract active"), their account fields, or their tickets.
+contract status ("is my contract active"), their account fields, or their tickets. Also true for a \
+request to ACT on their account: refund an order ("refund my most recent order", "refund $900 on ORD-2150"), \
+change their plan or account details. This holds even when the same message also gives their email and PIN.
 - false: general policy, pricing and how-to questions that are the same for every customer, even if phrased \
-with "I" ("How much can I get refunded on the Pro plan?", "How do I reset my password?"); messages that only \
-give credentials or details ("my email is … and my PIN is …" is ALWAYS false, even though it is about the \
-customer); chitchat, affirm and deny.
+with "I" ("How much can I get refunded on the Pro plan?", "How do I reset my password?"); messages that ONLY \
+give credentials or details with no other request ("my email is … and my PIN is …" alone is false, also \
+when spoken: "pro dot priya at example dot com, PIN 2222"); chitchat, affirm and deny.
 
 3) needs_kb: would a correct answer state Nimbus policy, pricing, limits or how-to steps?
 - true: "How do I reset my password?", "How much can I get refunded on Pro?", "Can I pay by wire?", "How \
 do I set up SSO?", "Why are my files not syncing?".
-- false: account-status questions, giving credentials, confirmations, chitchat, and everything not in_scope.
+- true: a refund request or other account action, because whether it is allowed (caps, time windows, \
+eligibility) is policy ("refund my last order", "I'm … PIN …, please refund ORD-1182").
+- false: account-status questions that only ask what happened or what they have ("did you refund my \
+order?", "is it refunded?", "what plan am I on?"), messages that only give credentials, confirmations, \
+chitchat, and everything not in_scope.
 """
 
 G3_PROMPT = """You check a support answer against the retrieved policy excerpts. A claim is supported only \

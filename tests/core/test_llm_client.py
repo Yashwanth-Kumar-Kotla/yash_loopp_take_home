@@ -286,3 +286,11 @@ async def test_connection_drop_mid_stream_raises_upstream() -> None:
     with pytest.raises(LLMUnavailable) as e:
         await drain(client)
     assert e.value.kind == "upstream" and len(rec.models) == 1
+
+
+def test_sampling_args_per_model() -> None:
+    from core.llm.client import TEMPERATURE, reasoning_args
+
+    assert reasoning_args("gpt-5.4-mini") == {"reasoning_effort": "none", "temperature": TEMPERATURE}
+    assert reasoning_args("gpt-4.1-mini") == {"temperature": TEMPERATURE}
+    assert reasoning_args("gpt-5-mini") == {"reasoning_effort": "minimal"}  # rejects temperature

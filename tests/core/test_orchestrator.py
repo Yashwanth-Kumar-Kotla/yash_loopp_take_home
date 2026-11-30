@@ -89,7 +89,9 @@ class FakeLLM:
                 self.words_emitted += 1
                 yield TextDelta(text=word + " ")
         else:
-            name, args = step
+            name, args, *preamble = step  # optional 3rd item: text the model writes before the tool call
+            for word in preamble[0].split(" ") if preamble else []:
+                yield TextDelta(text=word + " ")
             yield ToolCallDelta(index=0, id=f"call_{self.calls}", name=name, args_fragment=json.dumps(args))
         yield UsageDelta(usage=Usage(model=self.model, input_tokens=100, output_tokens=20))
         yield Done(finish_reason="stop" if isinstance(step, str) else "tool_calls", model=self.model)
@@ -193,8 +195,11 @@ async def test_refund_chain_event_order(pool: asyncpg.Pool) -> None:
             VERIFY,
             ("get_account_overview", {}),
             ("search_policies", {"query": "refund policy pro"}),
-            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "not using it"}),
-            "I can refund $79.00 on order ORD-1182 [c1]. Shall I go ahead?",
+            (
+                "issue_refund",
+                {"order_id": "ORD-1182", "amount": "79", "reason": "not using it"},
+                "ORD-1182 is within the Pro refund limits [c1].",
+            ),
             "Done! Your refund of $79.00 is on its way.",
         ],
         intents=["in_scope", "affirm"],
@@ -209,7 +214,8 @@ async def test_refund_chain_event_order(pool: asyncpg.Pool) -> None:
         "issue_refund",
     ]
     assert of(ev, "tool_end")[-1].error_code == "needs_confirmation"
-    assert "Shall I go ahead?" in text_of(ev)
+    assert "within the Pro refund limits" in text_of(ev)  # the model's explanation, streamed
+    assert "To confirm: **Refund $79.00 on order ORD-1182**" in text_of(ev)  # the system's exact proposal
     assert of(ev, "citation")[0].chunk_ids == ["refunds#1"]
     assert of(ev, "citation")[0].tags == ["c1"]
     assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
@@ -1020,7 +1026,6 @@ async def test_lookups_after_verification_run_without_model_steps(pool: asyncpg.
         [
             VERIFY,
             ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
-            "I can refund $79 on ORD-1182 [c1]. Confirm?",
         ],
         intents=["in_scope+account+kb"],
     )
@@ -1034,7 +1039,7 @@ async def test_lookups_after_verification_run_without_model_steps(pool: asyncpg.
         "issue_refund",
     ]
     assert llm.forced == []
-    assert llm.calls == 3  # verify step, refund step, final text: no model steps for the lookups
+    assert llm.calls == 2  # verify step, refund step: no model steps for the lookups or the confirmation
     assert deps.retriever.queries[-1][1] == "pro"  # type: ignore[attr-defined]  # searched AFTER verify, with tier
 
 
@@ -1084,3 +1089,141 @@ async def test_search_span_records_retrieval_scores(pool: asyncpg.Pool) -> None:
     r = search.attrs["retrieval"]
     assert r["band"] == "answer" and r["confidence"] == 0.9
     assert r["chunks"][0] == {"id": "refunds#1", "cite": "c1", "cosine": 0.66}
+
+
+# ---------------------------------------------------------------- latency: fewer serial waits
+
+REFUND_1182 = ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"})
+
+
+async def test_lookups_after_verification_run_concurrently(pool: asyncpg.Pool, monkeypatch: Any) -> None:
+    """After verification the account lookup and the policy search are independent reads: they overlap,
+    so the wait is the slower of the two, not the sum."""
+    import dataclasses
+
+    from core.tools import registry
+
+    real = registry.REGISTRY["get_account_overview"]
+
+    async def slow_overview(ctx: Any, args: Any) -> Any:
+        await asyncio.sleep(0.3)
+        return await real.fn(ctx, args)
+
+    slow = dataclasses.replace(real, fn=slow_overview)
+    monkeypatch.setitem(registry.REGISTRY, "get_account_overview", slow)
+    llm = FakeLLM(
+        [VERIFY, ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}), "Confirm?"],
+        intents=["in_scope+account+kb"],
+    )
+    deps = make_deps(pool, llm)
+    deps.retriever = StubRetriever(delay=0.3)  # type: ignore[assignment]
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Please refund my most recent order.")
+    started = [e.name for e in of(ev, "tool_start")][:3]
+    assert started == ["verify_customer", "get_account_overview", "search_policies"]
+    assert all(e.ok for e in of(ev, "tool_end")[:3])
+    assert deps.retriever.queries[-1][1] == "pro"  # type: ignore[attr-defined]  # still searched with the tier
+    assert of(ev, "turn_end")[0].latency_ms < 550  # ~0.3 s overlapped, not 0.6 s in a row
+
+
+@pytest.mark.parametrize("reply", ["yes", "Yes please.", "yeah, go ahead", "ok do it"])
+async def test_plain_yes_to_a_pending_action_skips_the_classifier(pool: asyncpg.Pool, reply: str) -> None:
+    llm = FakeLLM(
+        [VERIFY, REFUND_1182, "Confirm?", "Done."],
+        intents=["in_scope+account+kb"],
+        g1_delay=0.5,
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Please refund ORD-1182.")
+    ev = await turn(deps, sid, reply)
+    assert of(ev, "tool_end")[0].name == "issue_refund" and of(ev, "tool_end")[0].ok
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 1
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["affirm"]
+    assert of(ev, "turn_end")[0].latency_ms < 400  # no 0.5 s classifier call
+
+
+@pytest.mark.parametrize(
+    "reply", ["yes but only $50", "yes, and what's my plan?", "no wait, refund ORD-1101"]
+)
+async def test_anything_more_than_a_plain_yes_or_no_still_goes_to_the_classifier(
+    pool: asyncpg.Pool, reply: str
+) -> None:
+    llm = FakeLLM(
+        [VERIFY, REFUND_1182, "Confirm?", "Sure."],
+        intents=["in_scope+account+kb", "in_scope"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Please refund ORD-1182.")
+    ev = await turn(deps, sid, reply)
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["in_scope"]  # the classifier decided
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
+
+
+@pytest.mark.parametrize("reply", ["no", "No thanks.", "cancel", "nope, don't"])
+async def test_plain_no_to_a_pending_action_skips_the_classifier(pool: asyncpg.Pool, reply: str) -> None:
+    llm = FakeLLM(
+        [VERIFY, REFUND_1182, "Confirm?", "Okay."],
+        intents=["in_scope+account+kb"],
+        g1_delay=0.5,
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. Please refund ORD-1182.")
+    ev = await turn(deps, sid, reply)
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["deny"]
+    assert (await deps.store.load(sid)).facts.pending_confirmation is None
+    assert await pool.fetchval("SELECT count(*) FROM refunds") == 0
+
+
+async def test_system_search_for_a_refund_request_uses_the_policy_topic(pool: asyncpg.Pool) -> None:
+    """Measured: the raw message ("I'm …@…, PIN 2222. Please refund my most recent order.") retrieves at
+    confidence 0.33 (escalate band); the policy topic for the customer's plan retrieves at 0.93."""
+    llm = FakeLLM([VERIFY, REFUND_1182, "Confirm?"], intents=["in_scope+account+kb"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "Hi, I'm pro.priya@example.com, PIN 2222. Please refund my most recent order.")
+    query, tier = deps.retriever.queries[-1]  # type: ignore[attr-defined]
+    assert query == "refund policy for the pro plan: refund limits, time window and eligibility"
+    assert tier == "pro"
+
+
+async def test_system_search_never_sends_the_email_or_pin(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "Here is how SSO works [c1]."], intents=["in_scope+account+kb"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222. How do I set up SSO for my team?")
+    query, _ = deps.retriever.queries[-1]  # type: ignore[attr-defined]
+    assert "priya" not in query and "2222" not in query
+    assert "How do I set up SSO for my team?" in query
+
+
+@pytest.mark.parametrize("mode", ["text", "voice"])
+async def test_refund_proposal_is_confirmed_with_fixed_copy_not_another_model_step(
+    pool: asyncpg.Pool, mode: str
+) -> None:
+    """Once issue_refund has created a proposal, the system asks for confirmation with the exact amount and
+    order (from the gate's proposal, not the model): no extra model step (~0.6-1 s in production traces)."""
+    llm = FakeLLM(
+        [VERIFY, "You're verified, Priya.", REFUND_1182, "This text must never be used."],
+        intents=["in_scope", "in_scope+account+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    calls_before = llm.calls
+    ev = await turn(deps, sid, "Please refund ORD-1182.", mode=mode)
+    assert llm.calls - calls_before == 1  # the refund step only; the confirmation needs no model call
+    reply = text_of(ev)
+    assert "$79.00" in reply and "ORD-1182" in reply
+    assert ("**" in reply) is (mode == "text")  # voice copy has no markdown
+    assert of(ev, "turn_end")[0].text == reply
+    last = await pool.fetchval(
+        """SELECT content FROM messages WHERE session_id = $1::uuid AND role = 'assistant'
+           AND tool_name IS NULL ORDER BY id DESC LIMIT 1""",
+        sid,
+    )
+    assert last == reply
+    ev2 = await turn(deps, sid, "yes")
+    assert of(ev2, "tool_end")[0].name == "issue_refund" and of(ev2, "tool_end")[0].ok

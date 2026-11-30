@@ -68,12 +68,20 @@ class _FirstTokenTimeout(Exception):
     pass
 
 
+# A support agent wants the most likely wording. At the default 1.0, production replies occasionally carried a
+# stray foreign-script token or repeated a paragraph.
+TEMPERATURE = 0.3
+
+
 def reasoning_args(model: str) -> dict[str, Any]:
-    """GPT-5.x are reasoning models: ask for the least reasoning to keep latency low."""
+    """GPT-5.x are reasoning models: ask for the least reasoning to keep latency low. With reasoning off
+    (gpt-5.1+) or on a non-reasoning model, sampling is set too; gpt-5 with "minimal" rejects temperature."""
     if model.startswith("gpt-5"):
         newer = model.startswith(("gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.5"))
-        return {"reasoning_effort": "none" if newer else "minimal"}
-    return {}
+        if newer:
+            return {"reasoning_effort": "none", "temperature": TEMPERATURE}
+        return {"reasoning_effort": "minimal"}
+    return {"temperature": TEMPERATURE}
 
 
 def _usage(model: str, u: Any) -> Usage:

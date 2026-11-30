@@ -240,18 +240,26 @@ The demo **Chaos** menu (enabled with `DEMO_CHAOS=true`) injects a tool failure,
 
 ## Measured performance and cost
 
-Live text-mode suite, 22 turns, real models (from [docs/e2e.md](docs/e2e.md) and `perf_report.py`):
+Production (Vercel → Railway, real models), live smoke suite of 14 scenarios run twice, 42 turns:
 
 | Metric | Value |
 |---|---|
-| Whole turn, p50 / p95 | **1.55 s / 2.83 s** |
-| First visible token, p50 | 1.21 s |
-| Off-topic decline | ~0.4 to 0.6 s, **$0.00014** |
-| Policy answer (search + answer) | ~1.0 to 1.6 s, ~$0.0010 |
-| Refund chain, first turn (4 tools) | ~$0.0019 |
-| Whole suite | ~$0.020 |
+| First visible token, p50 / p95 | **1.22 s / 2.27 s** |
+| Whole reply, p50 / p95 | **1.66 s / 2.58 s** |
+| Refund request with email and PIN (verify, account, policy, proposal) | **~1.4–1.7 s** to first token (was 4.6 s) |
+| "yes" to a pending refund | **~0.8 s** (no classifier call) |
+| Off-topic decline | ~0.6 s, **$0.00014** |
+| Whole suite (22 turns) | ~$0.02 |
 
-What got latency there: the knowledge search starts alongside the scope check, the scope check runs in parallel with the first model step, lookups after a successful verification run directly instead of costing a model step each, and the guard model was picked by benchmark ([docs/bench.md](docs/bench.md)). Those changes took turn p50 from 1.92 s to 1.55 s and cut tokens by about 24%.
+A turn that needs tools now waits on two model calls in a row: the scope check (~0.6 s) and the answer's first token (~0.5–0.7 s). Everything else runs alongside them or without a model:
+
+- The knowledge search starts alongside the scope check, and the scope check runs in parallel with the first model step.
+- After a successful verification, the account lookup and the policy search run directly, at the same time, instead of costing a model step each.
+- For a refund request the system searches the refund policy topic for the customer's plan (confidence 0.93), not the request's own words (0.33, which escalated). That query's embedding is cached at startup.
+- When the refund tool returns a proposal, the system asks for the yes with the gate's exact amount and order. The model's explanation streams before the tool call, so no model step is spent on the question.
+- A plain "yes" or "no" to a pending question is decided without the scope check.
+
+Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24% ([docs/bench.md](docs/bench.md)).
 
 What keeps cost down: a small model for the guard checks, a byte-stable system prompt so OpenAI bills repeats at the cached rate, `reasoning_effort=none`, G3 only in the middle band, a rolling summary instead of the whole history, a 60k token budget per session, an embedding cache, and declines that never reach the main model.
 

@@ -41,7 +41,14 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
-from core.orchestrator.guards import check_grounding, cited_chunks, classify_intent, has_citation
+from core.orchestrator.guards import (
+    IntentResult,
+    check_grounding,
+    cited_chunks,
+    classify_intent,
+    has_citation,
+    plain_yes_no,
+)
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
 from core.tools.gate import latest_pin, missing_credentials, spoken_email
@@ -59,6 +66,9 @@ POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_PIN = re.compile(r"\b(?:pin\s*(?:is|:)?\s*)?(?:\d{4}|\*{4})\b", re.IGNORECASE)
+# A request to refund something of the customer's ("refund my last order", "refund $900 on ORD-2150")
+_REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+\b.*\brefund\b", re.I)
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
 
 # Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
@@ -331,14 +341,7 @@ class _Turn:
             and not gave_credentials
             and len(self.text.split()) >= 2
         ):
-            spec_ctx = self._tool_ctx(False)
-            spec_ctx.facts = self.facts.model_copy(deep=True)
-            spec_ctx.chaos = ChaosFlags()
-            spec_search = (
-                asyncio.ensure_future(execute("search_policies", {"query": self.text[:300]}, spec_ctx)),
-                spec_ctx.facts,
-            )
-            self._speculative.append(spec_search[0])
+            spec_search = self._start_search()
         # Latency: while G1 classifies, start the main model's first step speculatively. Skipped when an
         # action awaits confirmation (the affirm/deny outcome must be in the model's context).
         prefetch = (
@@ -353,10 +356,22 @@ class _Turn:
             if self.d.parallel_g1 and pending is None and self.facts.email_to_confirm is None
             else None
         )
+        # A plain "yes"/"no" to a pending question needs no classifier (live traces: ~0.75 s to label "yes").
+        # Anything more than that ("yes but only $50") still goes to G1.
+        plain = (
+            plain_yes_no(self.text)
+            if pending is not None or self.facts.email_to_confirm is not None
+            else None
+        )
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
-            g1, usage, timed_out = await classify_intent(
-                self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
-            )
+            if plain is not None:
+                g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)
+                usage, timed_out = None, False
+                s.set(rule="plain yes/no to a pending question")
+            else:
+                g1, usage, timed_out = await classify_intent(
+                    self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
+                )
             intent, needs_account = g1.intent, g1.needs_account
             s.set(
                 intent=intent,
@@ -431,7 +446,7 @@ class _Turn:
                 prefetch = None
             async for ev in self._run_tool(
                 "search_policies",
-                {"query": self.text[:300]},
+                {"query": self._kb_query()},
                 f"kb_{self.ctx.turn_id[:8]}",
                 precomputed=spec_search,
             ):
@@ -558,6 +573,13 @@ class _Turn:
                     async for ev in self._escalate(self.escalate_reason, self._escalation_summary()):
                         yield ev
                     return
+                proposal = self.facts.pending_confirmation
+                if proposal is not None and proposal.proposed_turn_id == self.ctx.turn_id:
+                    # The gate turned the call into a proposal: ask for the yes with the exact amount and
+                    # order from the proposal itself. No model step (~0.6-1 s), and no wording to get wrong.
+                    async for ev in self._confirm(proposal.summary, preamble=text):
+                        yield ev
+                    return
                 if self.ask_verify:
                     copy = (
                         prompts.VERIFY_FOR_PLAN_VOICE
@@ -576,15 +598,20 @@ class _Turn:
                     return
                 if call_name == "verify_customer" and self.facts.verified_customer_id:
                     # Just verified: run the lookups this turn needs ourselves instead of spending a model
-                    # step on each (live traces: ~0.66 s per step). The search now sees the customer's tier.
+                    # step on each (live traces: ~0.66 s per step). The search now sees the customer's tier,
+                    # and it starts before the account lookup so the two reads overlap.
+                    search = self._start_search() if self.needs_kb and not self.searched else None
                     if self.needs_account and not self.account_checked:
                         async for ev in self._run_tool(
                             "get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"
                         ):
                             yield ev
-                    if self.needs_kb and not self.searched:
+                    if search is not None:
                         async for ev in self._run_tool(
-                            "search_policies", {"query": self.text[:300]}, f"kb_{self.ctx.turn_id[:8]}"
+                            "search_policies",
+                            {"query": self._kb_query()},
+                            f"kb_{self.ctx.turn_id[:8]}",
+                            precomputed=search,
                         ):
                             yield ev
                         if self.escalate_reason or self.ask_verify:
@@ -817,6 +844,27 @@ class _Turn:
         async for ev in self._say(template.format(ticket_id=self.ticket_id)):
             yield ev
 
+    def _kb_query(self) -> str:
+        """What the system searches for when it runs the search itself. A refund REQUEST reads nothing
+        like the policy text (measured: confidence 0.33-0.47, the escalate/verify bands), while the policy
+        topic for the customer's plan scores 0.93-0.97. Anything else is searched in the customer's own
+        words, without their email or PIN."""
+        if _REFUND_REQUEST.search(self.text):
+            plan = f"the {self.facts.tier} plan" if self.facts.tier else "each plan"
+            return prompts.REFUND_POLICY_QUERY.format(plan=plan)
+        words = _PIN.sub(" ", _EMAIL.sub(" ", self.text))
+        return " ".join(words.split())[:300]
+
+    def _start_search(self) -> "tuple[asyncio.Task[ToolResult], SessionFacts]":
+        """Start a knowledge-base search with the customer's own words, without waiting for it. It runs on a
+        copy of the facts with chaos off; `_run_tool(..., precomputed=...)` adopts the result."""
+        ctx = self._tool_ctx(False)
+        ctx.facts = self.facts.model_copy(deep=True)
+        ctx.chaos = ChaosFlags()
+        task = asyncio.ensure_future(execute("search_policies", {"query": self._kb_query()}, ctx))
+        self._speculative.append(task)
+        return task, ctx.facts
+
     async def _mask_pin(self, pin: str) -> None:
         """Once a PIN has been used (right or wrong), scrub it from this turn's stored user message and from
         the in-memory history, so it is never stored or re-sent to the model on later turns."""
@@ -920,6 +968,18 @@ class _Turn:
         if self.ttft_ms is None:
             self.ttft_ms = int((time.perf_counter() - self.t0) * 1000)
         return TokenEvent(text=text)
+
+    async def _confirm(self, summary: str, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
+        voice = self.mode == "voice"
+        copy = (prompts.CONFIRM_VOICE if voice else prompts.CONFIRM_TEXT).format(action=summary)
+        if preamble.strip() and not voice:
+            copy = "\n\n" + copy  # after the model's explanation, which was already streamed
+        yield self._token(copy)
+        cites = cited_chunks(preamble, self.cite_map)
+        if cites:
+            yield CitationEvent(chunk_ids=[c for _, c in cites], tags=[t for t, _ in cites])
+        self.final_text = (preamble.strip() + copy).strip() if preamble.strip() else copy
+        await self._persist(StoredMessage(role="assistant", mode=self.mode, content=copy.strip()))
 
     async def _say(self, copy: str) -> AsyncGenerator[AgentEvent, None]:
         yield self._token(copy)

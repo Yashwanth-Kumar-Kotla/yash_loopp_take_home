@@ -1,0 +1,31 @@
+import pytest
+
+from core.orchestrator.guards import plain_yes_no
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("yes", "affirm"),
+        ("Yes please.", "affirm"),
+        ("yeah, go ahead", "affirm"),
+        ("ok do it", "affirm"),
+        ("Go ahead.", "affirm"),
+        ("Yes, that's right", "affirm"),
+        ("Sounds good, thanks!", None),  # no clear yes word: the classifier decides
+        ("no", "deny"),
+        ("No thanks.", "deny"),
+        ("cancel", "deny"),
+        ("nope, don’t", "deny"),  # curly apostrophe from voice transcripts
+        ("no, go ahead", None),  # mixed
+        ("don't do it", None),  # mixed by phrase: the classifier decides
+        ("ok, not now", None),
+        ("yes but only $50", None),
+        ("yes, and what's my plan?", None),
+        ("no wait, refund ORD-1101", None),
+        ("yes yes yes yes yes yes yes", None),  # too long to be a plain answer
+        ("", None),
+    ],
+)
+def test_plain_yes_no(text: str, expected: str | None) -> None:
+    assert plain_yes_no(text) == expected

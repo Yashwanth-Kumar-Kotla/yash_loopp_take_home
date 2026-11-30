@@ -46,6 +46,26 @@ class JsonLLM(Protocol):
     ) -> tuple[Any, Usage]: ...
 
 
+# Plain answers to a pending yes/no question. A reply made ONLY of these words (at most 6) is decided by rule;
+# anything else ("yes but only $50", "no wait, refund ORD-1101") goes to the classifier.
+_YES = {"yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "confirmed", "correct", "absolutely"}
+_NO = {"no", "nope", "nah", "cancel", "don't", "dont", "stop"}
+_FILLER = {"please", "go", "ahead", "do", "it", "thanks", "thank", "you", "that's", "right", "sounds", "good"}
+_YES_PHRASES = ("go ahead", "do it")  # "no, go ahead" and "don't do it" are mixed: they go to the classifier
+
+
+def plain_yes_no(text: str) -> Literal["affirm", "deny"] | None:
+    norm = " ".join(re.sub(r"[.,!?]", " ", text.lower().replace("\u2019", "'")).split())
+    words = norm.split()
+    if not words or len(words) > 6 or not set(words) <= _YES | _NO | _FILLER:
+        return None
+    yes = bool(set(words) & _YES) or any(p in norm for p in _YES_PHRASES)
+    no = bool(set(words) & _NO)
+    if yes == no:  # neither, or both
+        return None
+    return "affirm" if yes else "deny"
+
+
 async def classify_intent(
     llm: JsonLLM, model: str, user_text: str, last_assistant: str | None, awaiting_confirmation: bool
 ) -> tuple[IntentResult, Usage | None, bool]:
