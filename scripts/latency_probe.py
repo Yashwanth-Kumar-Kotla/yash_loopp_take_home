@@ -79,6 +79,8 @@ def components(spans: list[dict[str, Any]]) -> dict[str, list[float]]:
             if a.get("ttft_ms") is not None:
                 m["turn: first token"].append(float(a["ttft_ms"]))
             m["turn: whole reply"].append(ms)
+        elif kind == "guard" and name == "G1" and a.get("source") == "fast":
+            m["intent: fast classifier (local)"].append(ms)
         elif kind == "guard" and name == "G1" and not a.get("rule"):
             m["G1 scope check (gpt-4.1-mini)"].append(ms)
         elif kind == "guard" and name == "G3":
