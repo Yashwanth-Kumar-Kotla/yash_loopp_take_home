@@ -1,6 +1,7 @@
 """G1 (scope/intent), G3 (grounding) and G4 (citations): the model-based and text guards.
 G2 lives in core.rag.confidence, G5 in core.tools.gate."""
 
+import asyncio
 import re
 from typing import Any, Literal, Protocol
 
@@ -66,8 +67,21 @@ def plain_yes_no(text: str) -> Literal["affirm", "deny"] | None:
     return "affirm" if yes else "deny"
 
 
+# Production: G1 p50 0.71 s, p95 1.50 s (= the timeout). The tail is single slow requests, so a second,
+# identical request after HEDGE_AFTER_S usually answers first (standard request hedging). Costs one extra
+# ~$0.0003 call on the slowest ~third of turns.
+G1_HEDGE_AFTER_S = 0.8
+
+
 async def classify_intent(
-    llm: JsonLLM, model: str, user_text: str, last_assistant: str | None, awaiting_confirmation: bool
+    llm: JsonLLM,
+    model: str,
+    user_text: str,
+    last_assistant: str | None,
+    awaiting_confirmation: bool,
+    *,
+    hedge_after_s: float = G1_HEDGE_AFTER_S,
+    timeout_s: float = G1_TIMEOUT_S,
 ) -> tuple[IntentResult, Usage | None, bool]:
     """Returns (IntentResult, usage, timed_out). On timeout or error we fail OPEN to in_scope: the
     downstream guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier
@@ -79,11 +93,40 @@ async def classify_intent(
         {"role": "system", "content": prompts.G1_PROMPT},
         {"role": "user", "content": f"{context}Customer's latest message: {user_text!r}"},
     ]
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+
+    def attempt(eager: bool = False) -> asyncio.Task[tuple[IntentResult, Usage]]:
+        left = max(0.01, deadline - loop.time())
+        coro = llm.complete_json(msgs, IntentResult, timeout_s=left, model=model)
+        # eager: runs inline until it actually waits on the network, like a plain await
+        return asyncio.Task(coro, loop=loop, eager_start=eager)
+
+    tasks = [attempt(eager=True)]
     try:
-        result, usage = await llm.complete_json(msgs, IntentResult, timeout_s=G1_TIMEOUT_S, model=model)
-        return result, usage, False
-    except Exception:  # noqa: BLE001 - fail open by design, see docstring
-        return IntentResult(intent="in_scope", needs_account=False, needs_kb=False), None, True
+        if not tasks[0].done():
+            await asyncio.wait(tasks, timeout=hedge_after_s)
+        if not tasks[0].done():
+            tasks.append(attempt())  # hedge: whichever answers first wins
+        while tasks:
+            done = [t for t in tasks if t.done()]
+            if not done:
+                left = deadline - loop.time()
+                if left <= 0:
+                    break
+                finished, _ = await asyncio.wait(tasks, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                if not finished:
+                    break
+                done = list(finished)
+            for t in done:
+                tasks.remove(t)
+                if not t.cancelled() and t.exception() is None:
+                    result, usage = t.result()
+                    return result, usage, False
+    finally:
+        for t in tasks:
+            t.cancel()
+    return IntentResult(intent="in_scope", needs_account=False, needs_kb=False), None, True
 
 
 async def check_grounding(

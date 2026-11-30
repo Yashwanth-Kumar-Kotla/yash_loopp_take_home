@@ -35,10 +35,9 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 from core.config.settings import get_settings
 from core.memory.store import SessionBusy
 from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
-from core.orchestrator.speech import written_emails
 from core.pricing import Usage, cost_usd
 from core.tracing.tracer import Tracer, db_sink
-from services.voice_agent.bridge import events_to_speech, record_interruption
+from services.voice_agent.bridge import customer_turn, events_to_speech, record_interruption
 from services.voice_agent.metrics import PendingSpans, to_span
 
 log = logging.getLogger("voice")
@@ -108,12 +107,15 @@ class SupportAgent(Agent):
     async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
     ) -> AsyncIterable[str]:
-        last = next(
-            (m for m in reversed(chat_ctx.items) if isinstance(m, llm.ChatMessage) and m.role == "user"), None
-        )
-        # "pro dot Priya at example dot com" → "pro.priya@example.com": what the screen shows and the agent
-        # (credential checks, identity lock) sees. Text-to-speech says it the spoken way again.
-        text = written_emails((last.text_content or "").strip()) if last is not None else ""
+        said = [
+            (m.role, m.text_content or "")
+            for m in chat_ctx.items
+            if isinstance(m, llm.ChatMessage) and m.role in ("user", "assistant")
+        ]
+        # Everything the customer said since the agent last spoke, with spoken emails written out ("pro dot
+        # Priya at example dot com" → "pro.priya@example.com": what the screen shows and the credential checks
+        # see). None when they paused mid-email or mid-PIN: stay quiet and let them finish.
+        text = customer_turn(said)
         if not text:
             return
         turn_id = str(uuid.uuid4())

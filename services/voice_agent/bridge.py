@@ -10,13 +10,13 @@
 import asyncio
 import contextlib
 import itertools
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
 from core.memory.store import MemoryStore, StoredMessage
 from core.orchestrator import prompts
 from core.orchestrator.events import AgentEvent
-from core.orchestrator.speech import speakable
+from core.orchestrator.speech import dictation_unfinished, speakable, written_emails
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
@@ -125,3 +125,22 @@ async def record_interruption(store: MemoryStore, session_id: str, turn_id: str,
             turn_id,
             StoredMessage(role="assistant", mode="voice", content=spoken, interrupted=True),
         )
+
+
+def customer_turn(said: Sequence[tuple[str, str]]) -> str | None:
+    """What the customer said since the agent last spoke, as one message with spoken emails written out.
+    None when it ends mid-dictation (an email without its domain, "my PIN is" without four digits): end of
+    turn detection took a pause for the end, so the agent stays quiet and lets them finish."""
+    parts: list[str] = []
+    for role, text in reversed(said):
+        if role == "assistant" and text.strip():  # an empty one is the agent staying quiet: keep joining
+            break
+        if role == "user" and text.strip():
+            parts.append(text.strip())
+    parts.reverse()
+    # "…pro dot priya." + "At example dot com…": the pause became a full stop; drop it so the address joins up
+    joined = " ".join([p.rstrip(".,!?") for p in parts[:-1]] + parts[-1:])
+    joined = written_emails(joined)
+    if not joined or dictation_unfinished(joined):
+        return None
+    return joined

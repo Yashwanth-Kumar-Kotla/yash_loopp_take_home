@@ -189,9 +189,13 @@ async def main() -> int:
     a = p.parse_args()
     rows, failed = [], 0
     async with httpx.AsyncClient(base_url=a.api) as c:
+        # Start from the seeded demo data: refunds left by an earlier run make "refund my order" correctly
+        # say "already refunded", which would read as a failure here (and confuse anyone trying the demo).
+        await c.post("/demo/reset")
         for name, script in SCENARIOS.items():
             if a.only and a.only not in name:
                 continue
+            await c.post("/demo/reset")  # each scenario starts clean (they refund the same demo orders)
             sid = (await c.post("/sessions")).json()["session_id"]
             turns = [await chat(c, sid, text) for text in script]
             trace = (await c.get(f"/traces/{sid}?follow=false")).text
@@ -221,6 +225,8 @@ async def main() -> int:
                             len(t.tools),
                         )
                     )
+    async with httpx.AsyncClient(base_url=a.api) as c:
+        await c.post("/demo/reset")  # leave the demo clean for the next person
     print("\n| scenario | ttft ms | total ms | cost $ | tools |\n|---|---|---|---|---|")
     for r in rows:
         print(f"| {r[0]} | {r[1]} | {r[2]} | {r[3]:.5f} | {r[4]} |")

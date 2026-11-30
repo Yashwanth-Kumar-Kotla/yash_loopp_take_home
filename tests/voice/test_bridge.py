@@ -322,3 +322,20 @@ async def test_screen_gets_written_email_and_speech_gets_spoken_one() -> None:
     )
     shown = "".join(e["event"]["text"] for e in rec.sent if e["event"]["type"] == "token")
     assert shown == "I heard pro.priya@example.com. Is that right? Your reference is RF-9cc58722"
+
+
+def test_customer_words_since_the_agent_last_spoke_are_joined() -> None:
+    """Live call: "My email is pro dot pia." (pause) "At example dot com, and my PIN is 2222…" arrived as two
+    turns. The agent waits on the first and answers both as one message."""
+    from services.voice_agent.bridge import customer_turn
+
+    said = [
+        ("assistant", "Hi, this is Nimbus support."),
+        ("user", "My email is pro dot priya."),
+    ]
+    assert customer_turn(said) is None  # unfinished: stay quiet and wait for the rest
+    said.append(("user", "At example dot com, and my PIN is 2222."))
+    assert customer_turn(said) == "My email is pro.priya@example.com, and my PIN is 2222."
+    said.append(("assistant", "I heard pro.priya@example.com. Is that right?"))
+    said.append(("user", "Yes."))
+    assert customer_turn(said) == "Yes."

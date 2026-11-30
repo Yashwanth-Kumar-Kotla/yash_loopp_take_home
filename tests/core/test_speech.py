@@ -74,3 +74,24 @@ def test_written_emails(heard: str, shown: str) -> None:
 )
 def test_speakable(text: str, said: str) -> None:
     assert speakable(text) == said
+
+
+from core.orchestrator.speech import dictation_unfinished  # noqa: E402
+
+
+@pytest.mark.parametrize(
+    ("text", "unfinished"),
+    [
+        ("My email is pro dot pia.", True),  # live call: cut off mid-address
+        ("my email is pro.priya", True),
+        ("So it's pro.priya@example.com, and my PIN is", True),
+        ("my PIN is 2 2", True),
+        ("pro.priya@example.com and my PIN is 2222. Please refund my order.", False),
+        ("How do I reset my password?", False),
+        ("My email is pro.priya@example.com", False),  # a complete address on its own is a full turn
+        ("Yes.", False),
+        ("I don't remember my PIN", False),
+    ],
+)
+def test_dictation_unfinished(text: str, unfinished: bool) -> None:
+    assert dictation_unfinished(text) is unfinished
