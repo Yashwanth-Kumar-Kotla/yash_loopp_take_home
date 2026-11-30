@@ -95,3 +95,33 @@ def test_trained_model_loads_and_is_fast() -> None:
     p = m.predict("Please refund my most recent order.")
     assert (time.perf_counter() - t0) < 0.05
     assert p.result.intent == "in_scope" and p.result.needs_account
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hi, I'm pro.priya@example.com, PIN 2222. Please refund my most recent order.",
+        "pro.expired.omar@example.com PIN 4444, refund my last order please",
+        "refund ORD-1182 please",
+    ],
+)
+def test_a_refund_request_gets_both_lookups(text: str) -> None:
+    """Measured regression: the classifier gave these no flags, so the model spent extra steps on lookups."""
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=False, needs_kb=False), 0.99, 0.1, 0.1)
+    r = decide(pred, text)
+    assert r is not None and r.needs_account and r.needs_kb
+
+
+@pytest.mark.parametrize("text", ["Is it active? You just refunded it, right?", "did you do it or not?"])
+def test_follow_ups_that_lean_on_context_go_to_g1(text: str) -> None:
+    """Measured regression: decided without the conversation, this one searched, got a weak result and
+    escalated. G1 sees the agent's last message; the classifier doesn't."""
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=False, needs_kb=True), 0.95, 0.2, 0.9)
+    assert decide(pred, text, has_context=True) is None
+    assert decide(pred, text, has_context=False) is not None  # a first message has no context to lean on
+
+
+def test_status_questions_look_up_the_account_and_skip_the_search() -> None:
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=False, needs_kb=True), 0.95, 0.2, 0.9)
+    r = decide(pred, "did my refund go through?")
+    assert r is not None and r.needs_account and not r.needs_kb

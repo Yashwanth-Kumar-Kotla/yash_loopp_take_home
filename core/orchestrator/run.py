@@ -376,7 +376,7 @@ class _Turn:
         prediction = None
         if plain is None and pending is None and self.facts.email_to_confirm is None and self.d.fast_intent:
             prediction = self.d.fast_intent.predict(self.text)
-            fast = decide(prediction, self.text)
+            fast = decide(prediction, self.text, has_context=last_assistant is not None)
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
             if plain is not None:
                 g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)

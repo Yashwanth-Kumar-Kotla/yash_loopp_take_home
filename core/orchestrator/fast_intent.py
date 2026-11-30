@@ -155,21 +155,31 @@ _POLICY = re.compile(
     re.IGNORECASE,
 )
 _STATUS = re.compile(
-    r"\bdid\s+you\b|\bis\s+(?:it|my)\b.*\b(?:refunded|active|open)\b|\bwhat\s+plan\s+am\s+i\b", re.I
+    r"\bdid\s+you\b|\bis\s+(?:it|my)\b.*\b(?:refunded|active|open)\b|\bwhat\s+plan\s+am\s+i\b|"
+    r"\b(?:did|has|have)\s+my\b.*\b(?:refund|order)\b|\b(?:just\s+)?refunded\s+it\b|\bgo\s+through\b",
+    re.I,
 )
+# A request to refund something of the customer's: always needs their account and the refund policy.
+_REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+\b.*\brefund\b", re.I)
+# Follow-ups that only make sense with the agent's last message ("is it active?", "do it", "right?").
+_LEANS_ON_CONTEXT = re.compile(r"\b(?:it|that|this|those|them|one)\b|\bright\?|^\s*(?:and|so|but|or)\b", re.I)
 
 
-def decide(pred: Prediction, text: str) -> IntentResult | None:
+def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentResult | None:
     """The classifier's call when it is sure enough for this kind of intent, with the flags backed by rules;
-    None means "ask G1"."""
+    None means "ask G1". With an earlier agent message, short follow-ups that lean on it go to G1, which
+    sees that message."""
     r = pred.result
     if pred.confidence < CONFIDENT[r.intent]:
         return None
+    if has_context and len(text.split()) <= 14 and _LEANS_ON_CONTEXT.search(text):
+        return None
     if r.intent != "in_scope":
         return r
+    if _REFUND_REQUEST.search(text) and not _STATUS.search(text):
+        return IntentResult(intent="in_scope", needs_account=True, needs_kb=True)
+    if _STATUS.search(text):  # what happened on their account: a lookup, not policy
+        return IntentResult(intent="in_scope", needs_account=True, needs_kb=False)
     account = r.needs_account or bool(_ACCOUNT.search(text))
-    status_only = bool(_STATUS.search(text))
-    kb = (r.needs_kb and not (status_only and pred.p_kb < 0.6)) or (
-        bool(_POLICY.search(text)) and not status_only
-    )
+    kb = r.needs_kb or bool(_POLICY.search(text))
     return IntentResult(intent="in_scope", needs_account=account, needs_kb=kb)
