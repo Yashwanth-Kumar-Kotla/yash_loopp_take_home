@@ -3,12 +3,13 @@
 - yields only the reply text, which LiveKit speaks sentence by sentence
 - publishes EVERY event (except spans, which go to the DB/trace stream) to the browser over the data
   channel, wrapped as {"turn_id", "event"}, so the voice UI reuses the exact chat reducer
-- speaks a short, tool-aware filler once if a tool is running and no words have come for a while
-  (the gap is otherwise silent on a phone-like channel)
+- speaks a short filler once if no words have come for a while: tool-aware once a tool is running, and a
+  generic one ("One moment.") if the turn is slow before any tool starts. The gap is otherwise silent.
 """
 
 import asyncio
 import contextlib
+import itertools
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -20,7 +21,11 @@ Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
 # filler timed from the tool's start came too late and the customer spoke into the silence.
 FILLER_AFTER_S = 0.4
+# Live call: no tool had started yet (scope check up to 1.5 s), so no filler played and the customer heard
+# 2-8 s of silence after they stopped talking. Any turn still silent at 0.75 s now gets a generic filler.
+IDLE_FILLER_AFTER_S = 0.75
 _DONE = object()
+_generic = itertools.cycle(prompts.FILLER_GENERIC)
 
 
 async def events_to_speech(
@@ -30,6 +35,7 @@ async def events_to_speech(
     turn_id: str,
     user_text: str,
     filler_after_s: float = FILLER_AFTER_S,
+    idle_filler_after_s: float = IDLE_FILLER_AFTER_S,
 ) -> AsyncIterator[str]:
     async def send(event: dict[str, Any]) -> None:
         with contextlib.suppress(Exception):  # a UI glitch must never break the spoken reply
@@ -54,13 +60,15 @@ async def events_to_speech(
     last_tool: str | None = None
     try:
         while True:
-            waiting_on_tool = last_tool is not None and not spoke and not filler_done
-            remaining = max(0.0, filler_after_s - (loop.time() - started))
+            waiting = not spoke and not filler_done
+            after = filler_after_s if last_tool is not None else idle_filler_after_s
+            remaining = max(0.0, after - (loop.time() - started))
             try:
-                item = await (asyncio.wait_for(queue.get(), remaining) if waiting_on_tool else queue.get())
+                item = await (asyncio.wait_for(queue.get(), remaining) if waiting else queue.get())
             except TimeoutError:
                 filler_done = True
-                yield prompts.FILLER.get(last_tool or "", "One moment.") + " "
+                filler = prompts.FILLER.get(last_tool or "") if last_tool else None
+                yield (filler or next(_generic)) + " "
                 continue
             if item is _DONE:
                 return

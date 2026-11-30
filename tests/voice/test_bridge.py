@@ -249,3 +249,49 @@ def test_end_of_turn_spans_wait_for_the_turn_they_belong_to() -> None:
     drained = pending.drain()
     assert drained == [(("eou", "end of turn", 420.0, {"transcription_delay_ms": 180}), t)]
     assert pending.drain() == []
+
+
+async def test_filler_when_nothing_is_said_even_before_any_tool() -> None:
+    """Live call: the scope check alone took up to 1.5 s, no tool had started, so no filler played and the
+    customer heard 2-8 s of silence. A generic filler now covers any slow start."""
+    out = await collect(
+        events_to_speech(
+            scripted(0.15, TokenEvent(text="Hi."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.02,
+            idle_filler_after_s=0.05,
+        )
+    )
+    assert out[0].strip() in prompts.FILLER_GENERIC
+    assert out[1:] == ["Hi."]
+
+
+async def test_no_generic_filler_when_the_reply_is_quick() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(0.02, TokenEvent(text="Hi."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            idle_filler_after_s=0.3,
+        )
+    )
+    assert out == ["Hi."]
+
+
+async def test_generic_fillers_vary_between_turns() -> None:
+    said = set()
+    for _ in range(len(prompts.FILLER_GENERIC)):
+        out = await collect(
+            events_to_speech(
+                scripted(0.08, TokenEvent(text="Hi."), END),
+                Recorder(),
+                turn_id="t",
+                user_text="x",
+                idle_filler_after_s=0.02,
+            )
+        )
+        said.add(out[0].strip())
+    assert said == set(prompts.FILLER_GENERIC)

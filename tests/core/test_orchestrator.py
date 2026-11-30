@@ -865,8 +865,12 @@ async def test_failed_verification_says_it_failed_with_attempts_left(pool: async
     assert text_of(ev) == prompts.VERIFY_FAILED_TEXT.format(left=2)
 
 
-async def test_voice_prompt_asks_to_read_back_email() -> None:
-    assert "read back" in prompts.VOICE_RULES.lower()
+async def test_voice_prompt_leaves_the_read_back_to_the_system() -> None:
+    """Live call: the model read the email back itself (twice, as text) instead of calling verify_customer,
+    so the system's read-back state never existed and the customer had to say "yes" twice."""
+    rules = prompts.VOICE_RULES.lower()
+    assert "call verify_customer right away" in rules
+    assert "don't read the email back yourself" in rules
 
 
 # ---------------------------------------------------------------- voice-test round 2 fixes
@@ -1216,8 +1220,13 @@ async def test_refund_proposal_is_confirmed_with_fixed_copy_not_another_model_st
     ev = await turn(deps, sid, "Please refund ORD-1182.", mode=mode)
     assert llm.calls - calls_before == 1  # the refund step only; the confirmation needs no model call
     reply = text_of(ev)
-    assert "$79.00" in reply and "ORD-1182" in reply
-    assert ("**" in reply) is (mode == "text")  # voice copy has no markdown
+    if mode == "text":
+        assert "**Refund $79.00 on order ORD-1182**" in reply
+    else:  # said the way a person would, no markdown or symbols
+        assert reply == (
+            "Just to confirm: refund seventy-nine dollars on order O R D eleven eighty-two. "
+            "Should I go ahead?"
+        )
     assert of(ev, "turn_end")[0].text == reply
     last = await pool.fetchval(
         """SELECT content FROM messages WHERE session_id = $1::uuid AND role = 'assistant'
@@ -1227,3 +1236,41 @@ async def test_refund_proposal_is_confirmed_with_fixed_copy_not_another_model_st
     assert last == reply
     ev2 = await turn(deps, sid, "yes")
     assert of(ev2, "tool_end")[0].name == "issue_refund" and of(ev2, "tool_end")[0].ok
+
+
+class SequencedRetriever(StubRetriever):
+    def __init__(self, bands: list[str]) -> None:
+        super().__init__()
+        self.bands = list(bands)
+
+    async def search(self, query: str, tier: str | None, k: int = 5) -> RetrievalResult:
+        self.band = self.bands.pop(0) if self.bands else self.band
+        self.conf = {"answer": 0.9, "verify": 0.5, "escalate": 0.2}[self.band]
+        return await super().search(query, tier, k)
+
+
+async def test_weak_system_search_does_not_escalate_the_model_searches_itself(pool: asyncpg.Pool) -> None:
+    """Live call: "Did you do it or not?" → the system searched those exact words, got a weak result and
+    opened a human ticket. A weak result from the system's own guess now hands the search to the model."""
+    llm = FakeLLM(
+        [VERIFY, "You're verified.", "Yes, that's covered [c1]."], intents=["in_scope", "in_scope+kb"]
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    deps.retriever = SequencedRetriever(["escalate", "answer"])  # type: ignore[assignment]
+    ev = await turn(deps, sid, "Did you do it or not?")
+    assert await tickets(pool) == []
+    assert llm.forced == ["search_policies"]  # the model searched with its own query
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G2"] == ["escalate", "answer"]
+    assert "covered" in text_of(ev)
+
+
+async def test_weak_search_the_model_chose_still_escalates(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM([VERIFY, "You're verified."], intents=["in_scope", "in_scope+kb"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    deps.retriever = SequencedRetriever(["escalate", "escalate"])  # type: ignore[assignment]
+    await turn(deps, sid, "Can I get a refund in bitcoin?")
+    assert [r["reason_code"] for r in await tickets(pool)] == ["low_confidence"]

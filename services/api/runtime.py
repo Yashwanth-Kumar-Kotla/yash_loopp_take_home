@@ -3,7 +3,8 @@
 import logging
 from pathlib import Path
 
-from openai import AsyncOpenAI
+import httpx2  # the OpenAI SDK's own HTTP client package
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from core.config.rules import load_rules
 from core.config.settings import Settings
@@ -23,7 +24,13 @@ ROOT = Path(__file__).resolve().parents[2]
 
 async def build_deps(settings: Settings) -> Deps:
     pool = await create_pool(settings.database_url, min_size=2, max_size=20)
-    openai = AsyncOpenAI(api_key=settings.openai_api_key, max_retries=0)  # our client owns retry policy
+    # Keep connections to OpenAI open for 60 s (the SDK default is 5 s). Voice turns are usually more than 5 s
+    # apart, so each one paid a new TLS handshake before its first model call.
+    http = DefaultAsyncHttpxClient(
+        limits=httpx2.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=60)
+    )
+    # our client owns retry policy
+    openai = AsyncOpenAI(api_key=settings.openai_api_key, max_retries=0, http_client=http)
     llm = LLMClient(openai, model=settings.llm_model, fallback_model=settings.llm_fallback_model)
     embedder = OpenAIEmbedder(openai, settings.embed_model)
     refund_queries = [prompts.REFUND_POLICY_QUERY.format(plan=p) for p in prompts.REFUND_POLICY_PLANS]

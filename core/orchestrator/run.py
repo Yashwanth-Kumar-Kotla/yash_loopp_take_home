@@ -49,9 +49,10 @@ from core.orchestrator.guards import (
     has_citation,
     plain_yes_no,
 )
+from core.orchestrator.speech import spoken_dollars, spoken_order_id
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
-from core.tools.gate import latest_pin, missing_credentials, spoken_email
+from core.tools.gate import latest_pin, missing_credentials, spoken_email, to_cents
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
@@ -577,7 +578,7 @@ class _Turn:
                 if proposal is not None and proposal.proposed_turn_id == self.ctx.turn_id:
                     # The gate turned the call into a proposal: ask for the yes with the exact amount and
                     # order from the proposal itself. No model step (~0.6-1 s), and no wording to get wrong.
-                    async for ev in self._confirm(proposal.summary, preamble=text):
+                    async for ev in self._confirm(proposal, preamble=text):
                         yield ev
                     return
                 if self.ask_verify:
@@ -800,7 +801,14 @@ class _Turn:
             self.last_chunks = result.data["chunks"]
             self.cite_map = {c["cite"]: c["id"] for c in self.last_chunks}
             yield GuardEvent(layer="G2", decision=band, score=conf)
-            if band == "escalate" and not self.facts.verified_customer_id:
+            if band == "escalate" and precomputed is not None and not self.kb_forced:
+                # The SYSTEM's guess at a query (the customer's own words) came back weak. Live call: "Did you
+                # do it or not?" escalated on exactly that. Let the model search with its own query instead;
+                # only a weak result from that search escalates.
+                self.searched = False
+                self.kb_forced = True
+                self.force_tool = "search_policies"
+            elif band == "escalate" and not self.facts.verified_customer_id:
                 self.ask_verify = True  # they only saw public docs; their plan's docs may answer it
             elif band == "escalate":
                 self.escalate_reason = "low_confidence"
@@ -969,9 +977,17 @@ class _Turn:
             self.ttft_ms = int((time.perf_counter() - self.t0) * 1000)
         return TokenEvent(text=text)
 
-    async def _confirm(self, summary: str, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
+    async def _confirm(self, proposal: PendingAction, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
         voice = self.mode == "voice"
-        copy = (prompts.CONFIRM_VOICE if voice else prompts.CONFIRM_TEXT).format(action=summary)
+        if voice:
+            action = proposal.summary
+            if proposal.tool == "issue_refund":  # said, not read: "seventy-nine dollars", "O R D eleven…"
+                cents = to_cents(str(proposal.args["amount"]))
+                order = spoken_order_id(str(proposal.args["order_id"]))
+                action = f"refund {spoken_dollars(cents)} on order {order}"
+            copy = prompts.CONFIRM_VOICE.format(action=action)
+        else:
+            copy = prompts.CONFIRM_TEXT.format(action=proposal.summary)
         if preamble.strip() and not voice:
             copy = "\n\n" + copy  # after the model's explanation, which was already streamed
         yield self._token(copy)

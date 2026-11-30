@@ -120,7 +120,27 @@ class SupportAgent(Agent):
             yield "One moment, I'm still finishing your previous request."
 
 
-def build_session(proc: JobProcess) -> AgentSession[Any]:
+async def warm_up(deps: Deps, turn_detector: Any) -> None:
+    """Runs while the greeting plays. Live call: the first end-of-turn prediction hit its 3 s timeout and the
+    first model call waited on a cold connection, so the first answer came ~8 s after the customer stopped.
+    One throwaway prediction and one classifier call make the first real turn as fast as the rest."""
+    from livekit.agents import llm as lk_llm
+
+    from core.orchestrator.guards import classify_intent
+
+    chat = lk_llm.ChatContext.empty()
+    chat.add_message(role="user", content="Hi, I have a question about my account.")
+    results = await asyncio.gather(
+        turn_detector.predict_end_of_turn(chat, timeout=10),
+        classify_intent(deps.llm, deps.classifier_model, "hello", None, False),
+        return_exceptions=True,
+    )
+    for r in results:
+        if isinstance(r, BaseException):
+            log.warning("voice warm-up step failed: %r", r)
+
+
+def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
     s = get_settings()
     return AgentSession(
         vad=proc.userdata["vad"],
@@ -134,7 +154,7 @@ def build_session(proc: JobProcess) -> AgentSession[Any]:
         llm=lk_openai.LLM(model=s.llm_model),
         tts=cartesia.TTS(model="sonic-3"),
         turn_handling=TurnHandlingOptions(
-            turn_detection=MultilingualModel(),  # end-of-turn model: words, not just silence
+            turn_detection=turn_detector,  # end-of-turn model: words, not just silence
             endpointing={"mode": "fixed", "min_delay": 0.4, "max_delay": 3.0},
             interruption={
                 "enabled": True,
@@ -176,7 +196,8 @@ async def entrypoint(ctx: JobContext) -> None:
             await tracer.record_external(kind, name, duration_ms=ms, attrs=attrs, ended_at=ended_at)
 
     agent = SupportAgent(deps, session_id, publish, on_turn_start=file_pending_under)
-    session = build_session(ctx.proc)
+    turn_detector = MultilingualModel()
+    session = build_session(ctx.proc, turn_detector)
     tasks: set[asyncio.Task[Any]] = set()
 
     def spawn(coro: Any) -> asyncio.Task[Any]:
@@ -261,6 +282,7 @@ async def entrypoint(ctx: JobContext) -> None:
     await session.start(room=ctx.room, agent=agent)
     await deps.store.set_mode(session_id, "voice")
     history = await deps.store.all_messages(session_id)
+    spawn(warm_up(deps, turn_detector))  # alongside the greeting, so the first real turn isn't cold
     await session.say(WELCOME_BACK if history else GREETING)
 
     async def time_limit() -> None:

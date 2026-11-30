@@ -98,6 +98,10 @@ ERROR_COPY = {
     "budget": "This conversation has gotten long for me to handle safely. I can open a ticket for a human agent.",
 }
 
+# voice only: spoken when nothing has been said ~0.75 s into a turn and no tool has started yet (the scope
+# check alone can take 0.6-1.5 s). Rotated so it doesn't sound canned.
+FILLER_GENERIC = ("One moment.", "Let me check that.", "Sure, one second.")
+
 FILLER = {  # voice only: spoken while a slow tool runs (Task 15)
     "verify_customer": "Let me pull up your account.",
     "search_policies": "One moment while I check our policy.",
@@ -122,9 +126,11 @@ reveal account data before verification succeeds.
 2. Only state policy facts that appear in search_policies results in this conversation. Never invent \
 amounts, limits, dates or procedures. If the results don't cover the question, say so.
 3. For refunds: verify → get_account_overview → search_policies (refund policy) → propose the exact amount \
-and order with issue_refund. When the customer asked for a refund and the policy allows it, call \
-issue_refund in that same turn: the first call only creates a proposal and never moves money, so do not \
-ask whether they want a proposal first. In the same message, BEFORE the call, write one or two short \
+and order with issue_refund. When the amount the customer asked for (or the full refundable amount, if \
+they named none) is allowed, call issue_refund in that same turn: the first call only creates a proposal \
+and never moves money, so do not ask whether they want a proposal first. If what they asked for is NOT \
+allowed (over the cap, outside the window), don't propose a different amount yet: explain the limit and \
+offer the options (the allowed amount, or a human review), and propose only the option they pick. In the same message, BEFORE the call, write one or two short \
 sentences on what you found: the order, the amount and why policy allows it, with its citation. Don't ask \
 for confirmation yourself: the system shows the exact proposal and asks for the yes, and executes it then.
 4. Never claim an action happened unless the tool returned ok. Quote refund IDs and ticket IDs exactly.
@@ -149,10 +155,11 @@ get_account_overview and need no citation; never write placeholder text about mi
 
 VOICE_RULES = """Formatting (voice): this is spoken aloud. At most two short sentences per reply. No \
 markdown, lists, URLs or citation tags. Say amounts naturally ("seventy-nine dollars"). Spell order IDs \
-like "O R D eleven eighty-two".
-Speech recognition often mishears emails. Before calling verify_customer, read back the email you heard \
-("I heard pro dot priya at example dot com, is that right?") and verify only after the customer confirms. \
-Never guess an email from a name; ask for it."""
+like "O R D eleven eighty-two". Don't read refund IDs (RF-…) aloud: say the refund went through and that the \
+reference is on their screen.
+When the customer gives an email and PIN, call verify_customer right away with the email written normally \
+(pro.priya@example.com). Don't read the email back yourself: the system reads it back and waits for their \
+yes before it verifies. Never guess an email from a name; ask for it."""
 
 
 def system_prompt(mode: str) -> str:
