@@ -295,7 +295,7 @@ async def entrypoint(ctx: JobContext) -> None:
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
         if ev.new_state == "away":
-            spawn(session.say(NUDGE))
+            session.say(NUDGE)  # schedules itself and returns a handle, not a coroutine
 
             async def hang_up_later() -> None:
                 await asyncio.sleep(AWAY_HANGUP_S)
