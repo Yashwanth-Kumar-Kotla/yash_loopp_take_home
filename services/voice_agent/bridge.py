@@ -10,6 +10,7 @@
 import asyncio
 import contextlib
 import itertools
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from typing import Any
 
@@ -132,8 +133,10 @@ def customer_turn(said: Sequence[tuple[str, str]]) -> str | None:
     None when it ends mid-dictation (an email without its domain, "my PIN is" without four digits): end of
     turn detection took a pause for the end, so the agent stays quiet and lets them finish."""
     parts: list[str] = []
+    agent_last = ""
     for role, text in reversed(said):
         if role == "assistant" and text.strip():  # an empty one is the agent staying quiet: keep joining
+            agent_last = text
             break
         if role == "user" and text.strip():
             parts.append(text.strip())
@@ -141,6 +144,7 @@ def customer_turn(said: Sequence[tuple[str, str]]) -> str | None:
     # "…pro dot priya." + "At example dot com…": the pause became a full stop; drop it so the address joins up
     joined = " ".join([p.rstrip(".,!?") for p in parts[:-1]] + parts[-1:])
     joined = written_emails(joined)
-    if not joined or dictation_unfinished(joined):
+    asked = bool(re.search(r"\be-?mail\b", agent_last, re.IGNORECASE))
+    if not joined or dictation_unfinished(joined, asked_for_email=asked):
         return None
     return joined

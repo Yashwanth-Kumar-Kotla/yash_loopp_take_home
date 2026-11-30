@@ -86,18 +86,18 @@ def speakable(text: str) -> str:
     return _REFUND_ID.sub(lambda m: "R F ending in " + " ".join(m.group(1)[-4:]), text)
 
 
-_PARTIAL_ADDRESS = re.compile(r"\b[a-z0-9_+-]+(?:\.|\s+dot\s+)[a-z0-9_+-]+\b(?![^@]*@)", re.IGNORECASE)
+# A turn that ENDS on half an address ("…pro dot pia.", "…pro.priya"), so "my files on dropbox dot com won't
+# sync" is a normal sentence.
+_PARTIAL_AT_END = re.compile(r"\b[a-z0-9_+-]+(?:(?:\.|\s+dot\s+)[a-z0-9_+-]+)+[.,!?]?\s*$", re.IGNORECASE)
 _PIN_OPEN = re.compile(r"\bpin\s+(?:number\s+)?is\s*(?:\d[\s,.-]*){0,3}[.,!?]?\s*$", re.IGNORECASE)
 
 
-def dictation_unfinished(text: str) -> bool:
+def dictation_unfinished(text: str, *, asked_for_email: bool = False) -> bool:
     """The customer paused in the middle of spelling an email or PIN, and end-of-turn detection took the pause
     as the end ("My email is pro dot pia." then "at example dot com"). True when the text (emails already
-    written) holds an address with no @ yet, or ends on "my PIN is" with fewer than four digits."""
-    if (
-        "@" not in text
-        and re.search(r"\bemail\b|\bdot\b", text, re.IGNORECASE)
-        and _PARTIAL_ADDRESS.search(text)
-    ):
+    written) ends on an address with no @ yet while talking about an email (or right after the agent asked
+    for one), or ends on "my PIN is" with fewer than four digits."""
+    about_email = asked_for_email or bool(re.search(r"\be-?mail\b", text, re.IGNORECASE))
+    if "@" not in text and about_email and _PARTIAL_AT_END.search(text):
         return True
     return bool(_PIN_OPEN.search(text))

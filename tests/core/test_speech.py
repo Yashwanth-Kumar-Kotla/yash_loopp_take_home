@@ -91,7 +91,14 @@ from core.orchestrator.speech import dictation_unfinished  # noqa: E402
         ("My email is pro.priya@example.com", False),  # a complete address on its own is a full turn
         ("Yes.", False),
         ("I don't remember my PIN", False),
+        ("my files on dropbox dot com won't sync", False),  # not dictation: doesn't end on the address
+        ("My email is pro dot priya, can you check my plan?", False),
+        ("pro dot priya", False),  # bare fragment: only waits if the agent just asked for the email
     ],
 )
 def test_dictation_unfinished(text: str, unfinished: bool) -> None:
     assert dictation_unfinished(text) is unfinished
+
+
+def test_bare_fragment_waits_right_after_the_agent_asked_for_the_email() -> None:
+    assert dictation_unfinished("pro dot priya", asked_for_email=True)

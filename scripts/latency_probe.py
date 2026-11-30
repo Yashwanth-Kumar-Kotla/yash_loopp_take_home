@@ -28,12 +28,25 @@ def pct(xs: list[float], p: float) -> float:
     return xs[min(len(xs) - 1, int(round(p * (len(xs) - 1))))]
 
 
+async def post(c: httpx.AsyncClient, path: str) -> httpx.Response:
+    """Retries the caller's flaky network (the server side is what's being measured)."""
+    for attempt in range(5):
+        try:
+            return await c.post(path)
+        except httpx.TransportError:
+            if attempt == 4:
+                raise
+            await asyncio.sleep(2)
+    raise AssertionError("unreachable")
+
+
 async def run_scenarios(c: httpx.AsyncClient, rounds: int) -> list[str]:
     sids = []
     for _ in range(rounds):
-        await c.post("/demo/reset")
+        await post(c, "/demo/reset")
         for turns in SCENARIOS.values():
-            sid = (await c.post("/sessions")).json()["session_id"]
+            await post(c, "/demo/reset")
+            sid = (await post(c, "/sessions")).json()["session_id"]
             sids.append(sid)
             for text in turns:
                 body = {"session_id": sid, "turn_id": str(uuid.uuid4()), "text": text}
@@ -43,7 +56,7 @@ async def run_scenarios(c: httpx.AsyncClient, rounds: int) -> list[str]:
                             pass
                 except httpx.TransportError as e:  # the caller's network; the server still records its spans
                     print(f"(client network error, turn skipped: {type(e).__name__})", file=sys.stderr)
-    await c.post("/demo/reset")
+    await post(c, "/demo/reset")
     return sids
 
 
