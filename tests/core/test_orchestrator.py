@@ -16,7 +16,7 @@ from core.llm.client import Done, LLMUnavailable, TextDelta, ToolCallDelta, Usag
 from core.memory.store import MemoryStore
 from core.orchestrator import prompts
 from core.orchestrator.events import AgentEvent
-from core.orchestrator.run import Deps, TurnContext, run_turn
+from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
 from core.pricing import Usage, load_pricing
 from core.rag.retriever import RetrievalResult, ScoredChunk
 
@@ -1298,3 +1298,31 @@ async def test_voice_yes_after_read_back_carries_the_refund_request(pool: asyncp
     query, tier = deps.retriever.queries[-1]  # type: ignore[attr-defined]
     assert query.startswith("refund policy for the pro plan") and tier == "pro"
     assert text_of(ev).startswith("Found it. Just to confirm: refund seventy-nine dollars")
+
+
+async def test_discarding_the_speculative_step_does_not_wait_for_its_stream_to_close(
+    pool: asyncpg.Pool,
+) -> None:
+    """Phone call: after G1, discarding the speculative first step waited 0.5-0.7 s for its HTTP stream to
+    close before the turn moved on. It is now cancelled in the background."""
+
+    class SlowCloseLLM(FakeLLM):
+        async def stream(self, messages: Any, tools: Any, **kw: Any) -> AsyncIterator[Any]:  # type: ignore[override]
+            if self.calls == 0:  # the speculative step: still generating, and slow to close when cancelled
+                self.calls += 1
+                try:
+                    await asyncio.sleep(5)
+                    yield TextDelta(text="never used")
+                finally:
+                    await asyncio.shield(asyncio.sleep(0.5))
+                return
+            async for d in super().stream(messages, tools, **kw):
+                yield d
+
+    llm = SlowCloseLLM(["Answer [c1]."], intents=["in_scope+kb"], g1_delay=0.05)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How much can I get refunded on the Pro plan?")
+    assert "Answer" in text_of(ev)
+    assert of(ev, "turn_end")[0].latency_ms < 400  # not 0.5 s+ waiting on the discarded stream
+    await drain_background()

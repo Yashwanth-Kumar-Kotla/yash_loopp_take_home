@@ -8,6 +8,7 @@ trace store.
 
 import asyncio
 import contextlib
+import importlib
 import json
 import logging
 import os
@@ -84,7 +85,23 @@ async def get_deps() -> Deps:
     return _deps
 
 
+# Imported on first use these froze the agent loop for 0.1-0.6 s each during the greeting (phone call logs).
+# Loading them in the warm process keeps that work off the call.
+_PRELOAD = (
+    "openai.resources.embeddings",
+    "openai.lib.streaming.chat",
+    "openai.lib._parsing._embeddings",
+    "anyio._core._sockets",
+    "filelock",
+    "aiohttp.cookiejar",
+    "urllib3.util.retry",
+)
+
+
 def prewarm(proc: JobProcess) -> None:
+    for name in _PRELOAD:
+        with contextlib.suppress(ImportError):
+            importlib.import_module(name)
     proc.userdata["vad"] = silero.VAD.load(
         activation_threshold=0.5, min_speech_duration=0.1, min_silence_duration=0.35
     )

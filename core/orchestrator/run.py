@@ -183,11 +183,12 @@ class _Prefetch:
             yield item
 
     async def cancel(self) -> None:
+        """Discard it without waiting. Phone call: closing a model stream that is still generating took
+        0.5-0.7 s, and the turn sat idle for it. The close finishes in the background (drained on
+        shutdown)."""
         self._task.cancel()
-        try:
-            await self._task
-        except (asyncio.CancelledError, Exception):  # noqa: BLE001
-            pass
+        _BACKGROUND.add(self._task)
+        self._task.add_done_callback(_BACKGROUND.discard)
 
 
 class _Turn:
