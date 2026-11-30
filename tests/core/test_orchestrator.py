@@ -1377,3 +1377,17 @@ async def test_confirmation_says_so_when_the_proposal_is_less_than_asked(
         assert "human review" in reply
     else:
         assert "one hundred fifty dollars" in reply and "seventy-nine dollars" in reply and "$" not in reply
+
+
+async def test_a_read_that_recovers_on_retry_says_so_on_the_step(pool: asyncpg.Pool) -> None:
+    """Loom check: "Fail next tool" retried and answered, but the step looked like any other. The step's
+    summary now shows the recovery, so the failure handling is visible."""
+    from core.chaos import ChaosFlags
+
+    llm = FakeLLM([VERIFY, "You're verified."], intents=["in_scope"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await deps.store.save_chaos(sid, ChaosFlags(fail_next_tool=True))
+    ev = await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    end = of(ev, "tool_end")[0]
+    assert end.ok and "recovered on retry" in end.summary

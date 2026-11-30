@@ -796,7 +796,9 @@ class _Turn:
             ok=result.ok,
             duration_ms=result.duration_ms,
             error_code=code,
-            summary=_summarize(name, result),
+            # a read that failed once and then worked: show it (the failure handling is part of the story)
+            summary=_summarize(name, result)
+            + (" · recovered on retry" if result.ok and result.attempts > 1 else ""),
         )
         if code and code not in NOT_GATE_CODES:
             yield GuardEvent(
