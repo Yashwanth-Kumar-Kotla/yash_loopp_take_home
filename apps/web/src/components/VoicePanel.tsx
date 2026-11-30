@@ -118,8 +118,9 @@ function CallBar({
   const live = state === "speaking" || state === "thinking";
   const status = connection !== ConnectionState.Connected ? (connection === ConnectionState.Reconnecting ? "Reconnecting…" : "Connecting…") : STATE_COPY[state] ?? state;
   return (
-    <div className="rise flex items-center gap-5 rounded-xl border border-ink/15 bg-ink px-5 py-3.5 text-paper shadow-[0_18px_40px_-20px_rgba(22,20,15,0.6)]">
-      <div className="flex w-[150px] shrink-0 flex-col items-start gap-1.5">
+    // phones: waveform + controls on one row, captions on their own row below
+    <div className="rise flex flex-wrap items-center gap-x-4 gap-y-2.5 rounded-xl border border-ink/15 bg-ink px-3.5 py-3 text-paper shadow-[0_18px_40px_-20px_rgba(22,20,15,0.6)] md:flex-nowrap md:gap-5 md:px-5 md:py-3.5">
+      <div className="flex w-[110px] shrink-0 flex-col items-start gap-1.5 md:w-[150px]">
         <div className="voice-bars h-9 w-full">
           <BarVisualizer state={state} track={audioTrack} barCount={9} options={{ minHeight: 3 }} />
         </div>
@@ -129,7 +130,7 @@ function CallBar({
         </div>
       </div>
 
-      <div className="min-w-0 flex-1 space-y-1">
+      <div className="order-last w-full min-w-0 space-y-1 md:order-none md:w-auto md:flex-1">
         <p className="truncate text-[13px] text-paper/90" title={captions.agent}>
           <span className="mr-2 font-mono text-[10.5px] uppercase tracking-wider text-signal">agent</span>
           {captions.agent || <span className="text-paper/40">…</span>}
@@ -140,7 +141,7 @@ function CallBar({
         </p>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2.5">
+      <div className="ml-auto flex shrink-0 items-center gap-2.5 md:ml-0">
         {!canPlayAudio ? (
           <StartAudio
             label="🔈 Click to enable audio"
@@ -155,7 +156,7 @@ function CallBar({
             audio
           </span>
         )}
-        <div className="flex h-8 items-end gap-[3px]" aria-label="Your microphone level" title="Your microphone level">
+        <div className="hidden h-8 items-end gap-[3px] sm:flex" aria-label="Your microphone level" title="Your microphone level">
           {[0.08, 0.2, 0.35, 0.5, 0.7].map((t) => (
             <span
               key={t}

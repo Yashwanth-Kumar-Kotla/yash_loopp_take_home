@@ -23,12 +23,13 @@ export function PersonaPicker({ personas, onUse }: { personas: Persona[]; onUse:
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpen((o) => !o)}
-        className="rounded-md border border-rule bg-card px-3 py-1.5 font-mono text-[12px] text-ink-2 hover:border-ink/30"
+        className="whitespace-nowrap rounded-md border border-rule bg-card px-3 py-1.5 font-mono text-[12px] text-ink-2 hover:border-ink/30"
       >
-        Demo customers ▾
+        <span className="sm:hidden">Customers ▾</span>
+        <span className="hidden sm:inline">Demo customers ▾</span>
       </button>
       {open && (
-        <div className="rise absolute right-0 z-20 mt-2 w-[380px] rounded-lg border border-rule bg-card p-1.5 shadow-[0_12px_40px_-12px_rgba(22,20,15,0.25)]">
+        <div className="rise fixed inset-x-3 top-[104px] z-40 rounded-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:z-20 md:mt-2 md:w-[380px] border border-rule bg-card p-1.5 shadow-[0_12px_40px_-12px_rgba(22,20,15,0.25)]">
           <div className="px-2.5 pb-1.5 pt-1 font-mono text-[10.5px] uppercase tracking-wider text-muted">
             Seeded accounts · click to introduce yourself
           </div>
@@ -78,12 +79,12 @@ export function ChaosMenu({
     <div ref={ref} className="relative">
       <button
         onClick={() => setOpen((o) => !o)}
-        className={`rounded-md border px-3 py-1.5 font-mono text-[12px] ${armed ? "border-signal/50 bg-signal-soft text-signal" : "border-rule bg-card text-ink-2 hover:border-ink/30"}`}
+        className={`whitespace-nowrap rounded-md border px-3 py-1.5 font-mono text-[12px] ${armed ? "border-signal/50 bg-signal-soft text-signal" : "border-rule bg-card text-ink-2 hover:border-ink/30"}`}
       >
         {armed ? "Chaos armed" : "Chaos"} ▾
       </button>
       {open && (
-        <div className="rise absolute right-0 z-20 mt-2 w-[300px] rounded-lg border border-rule bg-card p-1.5 shadow-[0_12px_40px_-12px_rgba(22,20,15,0.25)]">
+        <div className="rise fixed inset-x-3 top-[104px] z-40 rounded-lg md:absolute md:inset-x-auto md:right-0 md:top-auto md:z-20 md:mt-2 md:w-[300px] border border-rule bg-card p-1.5 shadow-[0_12px_40px_-12px_rgba(22,20,15,0.25)]">
           <div className="px-2.5 pb-1.5 pt-1 font-mono text-[10.5px] uppercase tracking-wider text-muted">
             Demo failure injection · fires once
           </div>

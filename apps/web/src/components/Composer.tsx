@@ -48,7 +48,7 @@ export function Composer({
         className="block w-full resize-none bg-transparent px-2 py-1.5 text-[14.5px] leading-relaxed text-ink outline-none placeholder:text-muted disabled:cursor-not-allowed"
       />
       <div className="flex items-center gap-3 px-2 pt-1">
-        <span className="font-mono text-[10.5px] text-muted">Enter to send · Shift+Enter for a new line</span>
+        <span className="hidden font-mono text-[10.5px] text-muted sm:inline">Enter to send · Shift+Enter for a new line</span>
         <span className={`ml-auto font-mono text-[10.5px] tabular-nums ${tooLong ? "text-danger" : "text-muted"}`}>
           {value.length > MAX * 0.8 ? `${value.length}/${MAX}` : ""}
         </span>

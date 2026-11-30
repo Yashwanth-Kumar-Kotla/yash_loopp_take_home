@@ -44,7 +44,7 @@ export default function Console() {
   const scroller = useRef<HTMLDivElement>(null);
   const abort = useRef<AbortController | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  useEffect(() => setDrawerOpen(localStorage.getItem(DRAWER_KEY) === "1"), []);
+  useEffect(() => setDrawerOpen(localStorage.getItem(DRAWER_KEY) === "1" && window.innerWidth >= 768), []);
   const toggleDrawer = useCallback(() => {
     setDrawerOpen((o) => {
       localStorage.setItem(DRAWER_KEY, o ? "0" : "1");
@@ -142,16 +142,20 @@ export default function Console() {
   const lastUser = [...state.messages].reverse().find((m) => m.role === "user");
 
   return (
-    <div className="paper-bg flex h-screen flex-col">
+    <div className="paper-bg flex h-[100dvh] flex-col">
       {/* relative z-30: the header (and its dropdowns) must stack above the chat, whose animated messages
           create their own stacking layers and would otherwise paint over the menus */}
-      <header className="relative z-30 flex items-center gap-4 border-b border-rule bg-paper/80 px-6 py-3 backdrop-blur">
-        <div className="flex items-baseline gap-2.5">
+      {/* phones: two rows (brand + Chat/Voice, then the controls); desktop: one row */}
+      <header className="relative z-30 flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-rule bg-paper/80 px-4 py-2.5 backdrop-blur md:flex-nowrap md:px-6 md:py-3">
+        <div className="order-1 flex items-baseline gap-2.5">
           <span className="font-display text-[26px] leading-none tracking-tight text-ink">Nimbus</span>
-          <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-muted">support agent</span>
+          <span className="hidden font-mono text-[11px] uppercase tracking-[0.18em] text-muted sm:inline">support agent</span>
           <span className={`ml-1 h-1.5 w-1.5 self-center rounded-full ${state.busy ? "bg-signal pulse-dot" : "bg-ok"}`} />
         </div>
-        <div className="ml-auto flex items-center gap-2.5">
+        <div className="order-2 ml-auto md:order-3 md:ml-0">
+          <ModeToggle mode={state.mode} onChange={(mode) => void switchMode(mode)} voiceReady={!!sessionId && !state.busy} />
+        </div>
+        <div className="order-3 flex w-full items-center gap-1.5 md:order-2 md:ml-auto md:w-auto md:gap-2.5">
           <SessionMeter {...state.usage} />
           <PersonaPicker personas={personas} onUse={(p) => setDraft(`Hi, I'm ${p.email}, PIN ${p.pin}. `)} />
           {chaos && sessionId && (
@@ -163,7 +167,6 @@ export default function Console() {
               }}
             />
           )}
-          <ModeToggle mode={state.mode} onChange={(mode) => void switchMode(mode)} voiceReady={!!sessionId && !state.busy} />
           <button
             onClick={toggleDrawer}
             aria-pressed={drawerOpen}
@@ -174,7 +177,7 @@ export default function Console() {
           >
             Traces
             {lastTurnMs !== undefined && (
-              <span className={`tabular-nums ${drawerOpen ? "text-paper/70" : "text-muted"}`}>
+              <span className={`hidden tabular-nums sm:inline ${drawerOpen ? "text-paper/70" : "text-muted"}`}>
                 {lastTurnMs >= 1000 ? `${(lastTurnMs / 1000).toFixed(1)}s` : `${Math.round(lastTurnMs)}ms`}
               </span>
             )}
@@ -182,7 +185,7 @@ export default function Console() {
           <button
             onClick={() => void newSession()}
             disabled={state.busy}
-            className="rounded-md border border-rule bg-card px-3 py-1.5 font-mono text-[12px] text-ink-2 hover:border-ink/30 disabled:opacity-40"
+            className="ml-auto rounded-md border border-rule bg-card px-3 py-1.5 font-mono text-[12px] text-ink-2 hover:border-ink/30 disabled:opacity-40 md:ml-0"
             title="Start a new conversation"
           >
             New
@@ -193,13 +196,13 @@ export default function Console() {
       <div className="flex min-h-0 flex-1">
       <div className="flex min-w-0 flex-1 flex-col">
       <main ref={scroller} className="flex-1 overflow-y-auto">
-        <div className="mx-auto flex min-h-full max-w-[760px] flex-col px-6 pb-6 pt-6">
+        <div className="mx-auto flex min-h-full max-w-[760px] flex-col px-4 pb-6 pt-5 md:px-6 md:pt-6">
           <Banners banners={state.banners} onDismiss={(id) => dispatch({ type: "dismiss_banner", id })} />
 
           {state.messages.length === 0 ? (
-            <div className="rise my-auto py-16">
+            <div className="rise my-auto py-8 md:py-16">
               <p className="font-mono text-[11px] uppercase tracking-[0.2em] text-signal">Agent console</p>
-              <h1 className="mt-3 font-display text-[44px] leading-[1.05] text-ink">
+              <h1 className="mt-3 font-display text-[34px] leading-[1.05] text-ink md:text-[44px]">
                 Support that <em>checks</em> before it acts.
               </h1>
               <p className="mt-4 max-w-[520px] text-[15px] leading-relaxed text-ink-2">
@@ -232,7 +235,7 @@ export default function Console() {
         </div>
       </main>
 
-      <footer className="border-t border-rule bg-paper/80 px-6 pb-5 pt-3 backdrop-blur">
+      <footer className="border-t border-rule bg-paper/80 px-3 pb-3 pt-2 backdrop-blur md:px-6 md:pb-5 md:pt-3">
         <div className="mx-auto max-w-[760px]">
           {voiceConn ? (
             <VoicePanel

@@ -54,7 +54,10 @@ export function ObservabilityDrawer({ spans, live, onClose }: { spans: Span[]; l
   const idx = turn ? turns.indexOf(turn) : -1;
 
   return (
-    <aside className="flex h-full w-[min(500px,100vw)] shrink-0 flex-col border-l border-rule bg-card" aria-label="Observability">
+    <aside
+      className="fixed inset-0 z-40 flex flex-col bg-card md:static md:z-auto md:h-full md:w-[min(500px,100vw)] md:shrink-0 md:border-l md:border-rule"
+      aria-label="Observability"
+    >
       <div className="flex items-center gap-2 border-b border-rule px-4 py-2.5">
         <span className="font-mono text-[11px] uppercase tracking-[0.18em] text-ink">Observability</span>
         <span
@@ -177,7 +180,10 @@ function Timeline({ t }: { t: TurnTrace }) {
         {ticks.map((f) => (
           <span
             key={f}
-            className={`absolute ${f === 0 ? "" : f === 1 ? "-translate-x-full" : "-translate-x-1/2"}`}
+            // phones: start, middle and end only (five labels collide at that width)
+            className={`absolute whitespace-nowrap ${f === 0 ? "" : f === 1 ? "-translate-x-full" : "-translate-x-1/2"} ${
+              f === 0.25 || f === 0.75 ? "hidden sm:inline" : ""
+            }`}
             style={{ left: `${f * 100}%` }}
           >
             {ms(f * total)}
