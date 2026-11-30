@@ -161,6 +161,14 @@ describe("voice events", () => {
     expect(s.busy).toBe(true);
   });
 
+  it("first_audio is kept on the agent message, and the later exact value replaces the first estimate", () => {
+    let s = voice({ ...initialState, mode: "voice" }, { type: "turn_start", text: "what's my plan?" });
+    s = voice(s, { type: "first_audio", ms: 1180, filler: true });
+    s = voice(s, { type: "first_audio", ms: 1290, filler: true });
+    const a = s.messages.find((m) => m.role === "assistant")!;
+    expect(a.firstAudio).toEqual({ ms: 1290, filler: true });
+  });
+
   it("agent events flow through the same reducer as chat", () => {
     let s = voice({ ...initialState, mode: "voice" }, { type: "turn_start", text: "hi" });
     s = voice(s, { type: "tool_start", name: "verify_customer", label: "Verifying account tier…", args: {} });

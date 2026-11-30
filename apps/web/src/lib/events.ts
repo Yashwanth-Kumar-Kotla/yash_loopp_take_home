@@ -78,11 +78,13 @@ export function parseEvent(type: string, data: unknown): AgentEvent | null {
 export const FAILURE_CODES = new Set(["tool_failure", "verification_failed", "invalid_args", "unknown_tool"]);
 
 // ---- voice: the worker sends {turn_id, event} envelopes over the LiveKit data channel ("agent-events").
-// Same AgentEvents as chat, plus three voice-only lifecycle events.
+// Same AgentEvents as chat, plus voice-only events: turn lifecycle, and when the first audio reached the
+// caller (from the moment they stopped talking; filler = that first audio was a filler while work ran).
 const VoiceOnly = z.discriminatedUnion("type", [
   z.object({ type: z.literal("turn_start"), text: z.string() }),
   z.object({ type: z.literal("interrupted"), spoken: z.string() }),
   z.object({ type: z.literal("voice_ended"), reason: z.string() }),
+  z.object({ type: z.literal("first_audio"), ms: z.number(), filler: z.boolean() }),
 ]);
 export type VoiceOnlyEvent = z.infer<typeof VoiceOnly>;
 export type VoiceEvent = AgentEvent | VoiceOnlyEvent;

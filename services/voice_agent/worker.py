@@ -120,6 +120,9 @@ class SupportAgent(Agent):
         self.deps, self.session_id, self.publish = deps, session_id, publish
         self.current_turn_id: str | None = None
         self.on_turn_start = on_turn_start
+        # (turn id, ms until the first words went to speech, filler?), kept until text-to-speech reports
+        # its first byte
+        self.first_audio: tuple[str, float, bool] | None = None
 
     async def llm_node(
         self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings
@@ -137,8 +140,8 @@ class SupportAgent(Agent):
             return
         turn_id = str(uuid.uuid4())
         self.current_turn_id = turn_id
-        if self.on_turn_start is not None:
-            await self.on_turn_start(turn_id)
+        # how long end-of-turn detection took: the first-audio time counts from when the customer stopped
+        eou_ms = (await self.on_turn_start(turn_id)) if self.on_turn_start is not None else None
         store = self.deps.store
         try:
             async with store.turn_lock(self.session_id):
@@ -153,7 +156,11 @@ class SupportAgent(Agent):
                 tracer = Tracer(self.session_id, turn_id, [db_sink(self.deps.pool)])
 
                 async def first_speech(ms: float, filler: bool) -> None:
-                    # "first audio" in the drawer = this + text-to-speech's own first-byte time
+                    # "first audio" = end of turn + this + text-to-speech's first byte (added when it reports)
+                    base = (eou_ms or 0.0) + ms
+                    self.first_audio = (turn_id, base, filler)
+                    event = {"type": "first_audio", "ms": round(base), "filler": filler}
+                    await self.publish({"turn_id": turn_id, "event": event})
                     await tracer.record_external(
                         "tts", "first speech", duration_ms=ms, attrs={"filler": filler}
                     )
@@ -245,10 +252,16 @@ async def entrypoint(ctx: JobContext) -> None:
 
     pending_eou = PendingSpans()
 
-    async def file_pending_under(turn_id: str) -> None:
+    async def file_pending_under(turn_id: str) -> float | None:
+        """Files the end-of-turn span under the turn it started; returns its delay in ms (first audio
+        counts from when the customer stopped talking)."""
         tracer = Tracer(session_id, turn_id, [db_sink(deps.pool)])
+        eou_ms = None
         for (kind, name, ms, attrs), ended_at in pending_eou.drain():
             await tracer.record_external(kind, name, duration_ms=ms, attrs=attrs, ended_at=ended_at)
+            if kind == "eou":
+                eou_ms = float(attrs.get("end_of_utterance_delay_ms", ms))
+        return eou_ms
 
     agent = SupportAgent(deps, session_id, publish, on_turn_start=file_pending_under)
     turn_detector = MultilingualModel()
@@ -282,6 +295,12 @@ async def entrypoint(ctx: JobContext) -> None:
             return
         tracer = Tracer(session_id, agent.current_turn_id or f"voice-{session_id[:8]}", [db_sink(deps.pool)])
         spawn(tracer.record_external(kind, name, duration_ms=ms, attrs=attrs))
+        first = agent.first_audio
+        if kind == "tts" and first is not None and first[0] == agent.current_turn_id:
+            agent.first_audio = None  # the turn's first audio: add text-to-speech's real first-byte time
+            ms_total = round(first[1] + float(attrs.get("ttfb_ms", 0)))
+            event = {"type": "first_audio", "ms": ms_total, "filler": first[2]}
+            spawn(publish({"turn_id": first[0], "event": event}))
 
     @session.on("conversation_item_added")
     def _on_item(ev: Any) -> None:

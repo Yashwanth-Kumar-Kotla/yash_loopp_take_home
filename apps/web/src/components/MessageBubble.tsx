@@ -97,8 +97,22 @@ export function MessageBubble({ m, onRetry }: { m: UiMessage; onRetry?: () => vo
               </span>
             ))}
             {m.meta && (
+              // When the customer first heard (voice) or saw (chat) something, and the cost. Totals and
+              // per-stage timing are in the observability drawer.
               <span className="ml-auto tabular-nums">
-                first token {m.meta.ttftMs != null ? `${m.meta.ttftMs}ms` : "–"} · {(m.meta.latencyMs / 1000).toFixed(2)}s · ${m.meta.costUsd.toFixed(5)}
+                {m.mode === "voice" && m.firstAudio ? (
+                  <span title="From when you stopped talking to the first audio you heard">
+                    first audio {secs(m.firstAudio.ms)}
+                    {m.firstAudio.filler && (
+                      <span title="The first audio was a filler while a tool or check ran"> · filler</span>
+                    )}
+                  </span>
+                ) : (
+                  <span title="From sending the message to the first word on screen">
+                    first word {m.meta.ttftMs != null ? secs(m.meta.ttftMs) : "–"}
+                  </span>
+                )}
+                {` · $${m.meta.costUsd.toFixed(5)}`}
               </span>
             )}
           </div>
@@ -106,4 +120,8 @@ export function MessageBubble({ m, onRetry }: { m: UiMessage; onRetry?: () => vo
       </div>
     </div>
   );
+}
+
+function secs(ms: number): string {
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
 }

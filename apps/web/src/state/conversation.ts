@@ -28,6 +28,7 @@ export type UiMessage = {
   retryable?: boolean;
   interrupted?: boolean;
   meta?: { ttftMs: number | null; latencyMs: number; costUsd: number };
+  firstAudio?: { ms: number; filler: boolean }; // voice: customer stops talking -> first audio heard
 };
 
 export type Banner =
@@ -242,6 +243,9 @@ function onVoice(s: ConversationState, turnId: string | null, ev: VoiceEvent): C
         ],
       };
     }
+    case "first_audio":
+      if (!turnId) return s;
+      return updateAgent(s, turnId, (m) => ({ ...m, firstAudio: { ms: ev.ms, filler: ev.filler } }));
     case "interrupted":
       if (!turnId) return s;
       return updateAgent({ ...s, busy: false }, turnId, (m) => ({
