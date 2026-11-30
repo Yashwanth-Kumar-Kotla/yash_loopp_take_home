@@ -20,13 +20,11 @@ from core.orchestrator.events import AgentEvent
 from core.orchestrator.speech import dictation_unfinished, speakable, written_emails
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
-# Measured from TURN START: in the live test the first tool started only after a ~950 ms scope check, so a
-# filler timed from the tool's start came too late and the customer spoke into the silence.
-FILLER_AFTER_S = 0.4
-# Live calls: with no tool started yet (scope check up to 1.5 s) the customer heard 2-8 s of silence, so a
-# silent turn gets a generic filler. At 0.35 s it played on nearly every turn, quick ones included; 0.6 s
-# covers the slow turns only. Measured from turn start, like FILLER_AFTER_S.
-IDLE_FILLER_AFTER_S = 0.6
+# A filler only while real work runs: a tool, or the scope check as a model call (it sends a status event).
+# Fast turns (fixed copy, local classifier, plain answers) never get one: a filler is ~0.6 s of audio the
+# answer queues behind (live call: "You're on the Pro plan" was on screen while "One moment." was spoken).
+# Measured from turn start.
+FILLER_AFTER_S = 0.8
 # Turns answered at once with fixed copy (goodbye, thanks, decline, "who are you", handoff): a filler before
 # them is wrong ("Let me check that." → "You're welcome!").
 _NO_FILLER = {"decline", "chitchat", "assistant_identity", "audio_issue", "human_request", "closing"}
@@ -41,7 +39,6 @@ async def events_to_speech(
     turn_id: str,
     user_text: str,
     filler_after_s: float = FILLER_AFTER_S,
-    idle_filler_after_s: float = IDLE_FILLER_AFTER_S,
     on_first_speech: Callable[[float, bool], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
     # Screen updates go out in order from their own task: speech never waits on the data channel (live call:
@@ -69,7 +66,7 @@ async def events_to_speech(
     task = asyncio.create_task(pump())
     loop = asyncio.get_running_loop()
     started = loop.time()
-    spoke = filler_done = False
+    spoke = filler_done = working = False
     last_tool: str | None = None
     held = ""  # the tail of the reply that isn't a whole word yet
     metrics: list[asyncio.Task[None]] = []
@@ -81,9 +78,8 @@ async def events_to_speech(
 
     try:
         while True:
-            waiting = not spoke and not filler_done
-            after = filler_after_s if last_tool is not None else idle_filler_after_s
-            remaining = max(0.0, after - (loop.time() - started))
+            waiting = working and not spoke and not filler_done
+            remaining = max(0.0, filler_after_s - (loop.time() - started))
             try:
                 item = await (asyncio.wait_for(queue.get(), remaining) if waiting else queue.get())
             except TimeoutError:
@@ -103,7 +99,9 @@ async def events_to_speech(
             if ev.type == "guard" and ev.layer == "G1" and ev.decision in _NO_FILLER:
                 filler_done = True  # answered at once with fixed copy
             elif ev.type == "tool_start":
-                last_tool = ev.name
+                last_tool, working = ev.name, True
+            elif ev.type == "status":
+                working = True
             elif ev.type == "token":
                 spoke = True
                 # The screen gets the text as written (the event above); speech gets it speakable. Emails and

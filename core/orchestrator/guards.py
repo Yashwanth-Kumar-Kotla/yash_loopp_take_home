@@ -106,15 +106,49 @@ _CLOSING_WORDS = {
 }
 _BYE = {"bye", "goodbye"}
 _THANKS = {"thanks", "thank", "appreciate", "cheers"}
+# Greetings and "how are you" (live call: "Hi, how are you?" got "One moment." and then a model reply).
+_HELLO_WORDS = {
+    "hi",
+    "hello",
+    "hey",
+    "there",
+    "good",
+    "morning",
+    "afternoon",
+    "evening",
+    "how",
+    "are",
+    "you",
+    "doing",
+    "today",
+    "how's",
+    "it",
+    "going",
+    "is",
+    "everything",
+    "ok",
+    "okay",
+    "so",
+    "far",
+    "and",
+    "yo",
+}
+_HELLO = {"hi", "hello", "hey", "morning", "afternoon", "evening"}
 
 
-def closing(text: str) -> Literal["bye", "thanks"] | None:
+def closing(text: str) -> Literal["bye", "thanks", "hello"] | None:
+    """Small talk answered at once with fixed copy: a goodbye, a thanks, or a greeting."""
     words = re.sub(r"[.,!?]", " ", text.lower().replace("\u2019", "'")).split()
-    if not words or len(words) > 8 or not set(words) <= _CLOSING_WORDS:
+    if not words or len(words) > 8:
         return None
-    if set(words) & _BYE or ("that's" in words and "all" in words) or {"good", "day"} <= set(words):
-        return "bye"
-    return "thanks" if set(words) & _THANKS else None
+    if set(words) <= _CLOSING_WORDS:
+        if set(words) & _BYE or ("that's" in words and "all" in words) or {"good", "day"} <= set(words):
+            return "bye"
+        if set(words) & _THANKS:
+            return "thanks"
+    if set(words) <= _HELLO_WORDS and (set(words) & _HELLO or {"how", "you"} <= set(words)):
+        return "hello"
+    return None
 
 
 # Production: G1 p50 0.71 s, p95 1.50 s (= the timeout). The tail is single slow requests, so a second,

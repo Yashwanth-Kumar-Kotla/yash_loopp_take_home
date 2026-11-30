@@ -9,7 +9,14 @@ from typing import Any
 import asyncpg
 
 from core.orchestrator import prompts
-from core.orchestrator.events import AgentEvent, TokenEvent, ToolEndEvent, ToolStartEvent, TurnEndEvent
+from core.orchestrator.events import (
+    AgentEvent,
+    StatusEvent,
+    TokenEvent,
+    ToolEndEvent,
+    ToolStartEvent,
+    TurnEndEvent,
+)
 from core.orchestrator.run import TurnContext, drain_background, run_turn
 from core.pricing import Usage
 from services.voice_agent.bridge import events_to_speech, record_interruption
@@ -252,9 +259,24 @@ def test_end_of_turn_spans_wait_for_the_turn_they_belong_to() -> None:
     assert pending.drain() == []
 
 
-async def test_filler_when_nothing_is_said_even_before_any_tool() -> None:
-    """Live call: the scope check alone took up to 1.5 s, no tool had started, so no filler played and the
-    customer heard 2-8 s of silence. A generic filler now covers any slow start."""
+async def test_filler_while_the_scope_check_runs_as_a_model_call() -> None:
+    """Live call: the scope check alone took up to 1.5 s with no tool started, and the customer heard 2-8 s of
+    silence. While that check runs (it sends a status event), a generic filler covers it."""
+    out = await collect(
+        events_to_speech(
+            scripted(StatusEvent(label="Checking your request…"), 0.15, TokenEvent(text="Hi."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.05,
+        )
+    )
+    assert out[0].strip() in prompts.FILLER_GENERIC
+    assert out[1:] == ["Hi."]
+
+
+async def test_no_filler_when_no_work_is_running_however_slow() -> None:
+    """A filler is audio the answer queues behind: only real work (a tool, a model check) gets one."""
     out = await collect(
         events_to_speech(
             scripted(0.15, TokenEvent(text="Hi."), END),
@@ -262,21 +284,6 @@ async def test_filler_when_nothing_is_said_even_before_any_tool() -> None:
             turn_id="t",
             user_text="x",
             filler_after_s=0.02,
-            idle_filler_after_s=0.05,
-        )
-    )
-    assert out[0].strip() in prompts.FILLER_GENERIC
-    assert out[1:] == ["Hi."]
-
-
-async def test_no_generic_filler_when_the_reply_is_quick() -> None:
-    out = await collect(
-        events_to_speech(
-            scripted(0.02, TokenEvent(text="Hi."), END),
-            Recorder(),
-            turn_id="t",
-            user_text="x",
-            idle_filler_after_s=0.3,
         )
     )
     assert out == ["Hi."]
@@ -287,11 +294,11 @@ async def test_generic_fillers_vary_between_turns() -> None:
     for _ in range(len(prompts.FILLER_GENERIC)):
         out = await collect(
             events_to_speech(
-                scripted(0.08, TokenEvent(text="Hi."), END),
+                scripted(StatusEvent(label="Checking your request…"), 0.08, TokenEvent(text="Hi."), END),
                 Recorder(),
                 turn_id="t",
                 user_text="x",
-                idle_filler_after_s=0.02,
+                filler_after_s=0.02,
             )
         )
         said.add(out[0].strip())
@@ -313,7 +320,7 @@ async def test_screen_gets_written_email_and_speech_gets_spoken_one() -> None:
             rec,
             turn_id="t",
             user_text="x",
-            idle_filler_after_s=5,
+            filler_after_s=5,
         )
     )
     said = "".join(out)
@@ -350,23 +357,16 @@ async def test_first_speech_is_reported_once_with_whether_it_was_a_filler() -> N
 
     out = await collect(
         events_to_speech(
-            scripted(0.1, TokenEvent(text="Hi there."), END),
+            scripted(StatusEvent(label="Checking your request…"), 0.1, TokenEvent(text="Hi there."), END),
             Recorder(),
             turn_id="t",
             user_text="x",
-            idle_filler_after_s=0.03,
+            filler_after_s=0.03,
             on_first_speech=first,
         )
     )
     assert out[0].strip() in prompts.FILLER_GENERIC
     assert len(seen) == 1 and seen[0][1] is True and 20 <= seen[0][0] < 90
-
-
-def test_generic_filler_covers_slow_turns_only() -> None:
-    """At 0.35 s the filler played on nearly every turn; it is for slow ones."""
-    from services.voice_agent.bridge import IDLE_FILLER_AFTER_S
-
-    assert IDLE_FILLER_AFTER_S == 0.6
 
 
 async def test_no_filler_before_a_fixed_answer() -> None:
@@ -382,7 +382,7 @@ async def test_no_filler_before_a_fixed_answer() -> None:
             Recorder(),
             turn_id="t",
             user_text="Bye, thank you.",
-            idle_filler_after_s=0.05,
+            filler_after_s=0.05,
         )
     )
     assert "".join(out) == "You're welcome!"
@@ -404,7 +404,7 @@ async def test_speech_does_not_wait_for_screen_updates() -> None:
         phone,
         turn_id="t",
         user_text="x",
-        idle_filler_after_s=5,
+        filler_after_s=5,
     )
     first = await speech.__anext__()
     assert first == "Hi. " and loop.time() - t0 < 0.1  # not 3 x 0.2 s of screen updates

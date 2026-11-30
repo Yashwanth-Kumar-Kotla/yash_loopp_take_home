@@ -343,8 +343,8 @@ class _Turn:
                     yield ev
                 return
 
-        # A plain goodbye or thanks: fixed reply at once, no classifier or model call. Not while a yes/no is
-        # pending ("ok thanks" might be the yes).
+        # A plain goodbye, thanks or greeting: fixed reply at once, no classifier or model call. Not while a
+        # yes/no is pending ("ok thanks" might be the yes).
         bye = closing(self.text) if pending is None else None
         if bye is not None:
             yield GuardEvent(layer="G1", decision="closing")
@@ -354,6 +354,8 @@ class _Turn:
                 ("bye", True): prompts.GOODBYE_VOICE,
                 ("thanks", False): prompts.THANKS_TEXT,
                 ("thanks", True): prompts.THANKS_VOICE,
+                ("hello", False): prompts.HELLO_TEXT,
+                ("hello", True): prompts.HELLO_VOICE,
             }[(bye, voice)]
             async for ev in self._say(reply):
                 yield ev
@@ -400,6 +402,9 @@ class _Turn:
         if plain is None and pending is None and self.d.fast_intent:
             prediction = self.d.fast_intent.predict(self.text)
             fast = decide(prediction, self.text, has_context=last_assistant is not None)
+        if plain is None and fast is None:
+            # the scope check is a model call this turn (~0.6-1.5 s): voice may cover it with a filler
+            yield StatusEvent(label="Checking your request…")
         async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
             if plain is not None:
                 g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)

@@ -291,7 +291,7 @@ async def test_chitchat_no_tools_no_ticket(pool: asyncpg.Pool) -> None:
     llm = FakeLLM(["I'm doing well, thanks! How can I help?"], intents=["chitchat"])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
-    ev = await turn(deps, sid, "hey, how are you doing today?")  # plain thanks/bye get fixed copy instead
+    ev = await turn(deps, sid, "lovely weather we're having")  # greetings, thanks and goodbyes get fixed copy
     assert "doing well" in text_of(ev)
     assert llm.tools_offered == [None]
     assert await tickets(pool) == []
@@ -1411,3 +1411,13 @@ async def test_status_question_never_needs_policy_even_if_g1_says_so(pool: async
     ev = await turn(deps, sid, "Is it active? You just refunded it, right?")
     assert "search_policies" not in [e.name for e in of(ev, "tool_start")]
     assert await tickets(pool) == []
+
+
+async def test_greeting_gets_an_instant_fixed_reply(pool: asyncpg.Pool) -> None:
+    """Live call: "Hi, how are you?" waited on G1 and a model step, with "One moment." said first."""
+    llm = FakeLLM(["should never be used"], g1_delay=1.0)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "Hi, how are you?", mode="voice")
+    assert text_of(ev) == prompts.HELLO_VOICE and llm.calls == 0
+    assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["closing"]

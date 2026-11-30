@@ -200,6 +200,8 @@ GOODBYE_TEXT = "You're welcome! Have a great day."
 GOODBYE_VOICE = "You're welcome. Have a great day!"
 THANKS_TEXT = "You're welcome! Is there anything else I can help with?"
 THANKS_VOICE = "You're welcome. Anything else I can help with?"
+HELLO_TEXT = "Hi! I'm doing well, thanks. How can I help with your Nimbus account today?"
+HELLO_VOICE = "Hi! I'm doing well, thanks. How can I help today?"
 
 # Asked by the system right after a refund or account change becomes a proposal (no model step). {action} is
 # the gate's own description, e.g. "Refund $79.00 on order ORD-1182".

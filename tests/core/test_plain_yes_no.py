@@ -45,6 +45,12 @@ def test_plain_yes_no(text: str, expected: str | None) -> None:
         ("thanks but the refund didn't go through", None),
         ("bye bye bye bye bye bye bye bye bye", None),  # too long to be a plain closing
         ("Yes.", None),
+        ("Hi, how are you?", "hello"),
+        ("Good. How are you?", "hello"),
+        ("hello there", "hello"),
+        ("Hey, good morning!", "hello"),
+        ("hi, how do I reset my password?", None),  # a real question: normal turn
+        ("How are you able to help me with refunds?", None),
     ],
 )
 def test_closing(text: str, kind: str | None) -> None:
