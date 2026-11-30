@@ -1326,3 +1326,54 @@ async def test_discarding_the_speculative_step_does_not_wait_for_its_stream_to_c
     assert "Answer" in text_of(ev)
     assert of(ev, "turn_end")[0].latency_ms < 400  # not 0.5 s+ waiting on the discarded stream
     await drain_background()
+
+
+async def test_armed_model_failure_shows_even_when_the_speculative_step_is_discarded(
+    pool: asyncpg.Pool,
+) -> None:
+    """Loom check: "Provider 429" on a policy question did nothing. The speculative first step used up the
+    injected 429 and was then discarded. With a model failure armed, there is no speculative step."""
+    from core.chaos import ChaosFlags
+
+    class ChaosAwareLLM(FakeLLM):
+        async def stream(
+            self, messages: Any, tools: Any, *, chaos: Any = None, **kw: Any
+        ) -> AsyncIterator[Any]:  # type: ignore[override]
+            if chaos is not None and chaos.consume("rate_limit_next"):
+                raise LLMUnavailable("rate_limited", retry_after=2.0)
+            async for d in super().stream(messages, tools, chaos=chaos, **kw):
+                yield d
+
+    llm = ChaosAwareLLM(["Pro refunds are up to $100 [c1]."], intents=["in_scope+kb"], g1_delay=0.1)
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await deps.store.save_chaos(sid, ChaosFlags(rate_limit_next=True))
+    ev = await turn(deps, sid, "What's my refund limit?")
+    errors = of(ev, "error")
+    assert errors and errors[0].kind == "rate_limited"
+
+
+@pytest.mark.parametrize("mode", ["text", "voice"])
+async def test_confirmation_says_so_when_the_proposal_is_less_than_asked(
+    pool: asyncpg.Pool, mode: str
+) -> None:
+    """Loom check: "refund $900" → the model proposed the $500 cap with no explanation. The system's
+    confirmation now names both amounts and offers a human review of the rest."""
+    llm = FakeLLM(
+        [
+            VERIFY,
+            "You're verified.",
+            ("issue_refund", {"order_id": "ORD-1182", "amount": "79", "reason": "x"}),
+        ],
+        intents=["in_scope", "in_scope+account+kb"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    ev = await turn(deps, sid, "Please refund $150 on order ORD-1182.", mode=mode)
+    reply = text_of(ev)
+    if mode == "text":
+        assert "You asked for $150.00" in reply and "**Refund $79.00 on order ORD-1182**" in reply
+        assert "human review" in reply
+    else:
+        assert "one hundred fifty dollars" in reply and "seventy-nine dollars" in reply and "$" not in reply

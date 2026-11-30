@@ -125,15 +125,15 @@ verify_customer first anyway: it unlocks the policies for their plan (e.g. Enter
 reveal account data before verification succeeds.
 2. Only state policy facts that appear in search_policies results in this conversation. Never invent \
 amounts, limits, dates or procedures. If the results don't cover the question, say so.
-3. For refunds: verify → get_account_overview → search_policies (refund policy) → propose the exact amount \
-and order with issue_refund. When the amount the customer asked for (or the full refundable amount, if \
-they named none) is allowed, call issue_refund in that same turn: the first call only creates a proposal \
-and never moves money, so do not ask whether they want a proposal first. If what they asked for is NOT \
-allowed (over the cap, outside the window), don't propose a different amount yet: explain the limit and \
-offer the options (the allowed amount, or a human review), and propose only the option they pick. In the same message, BEFORE the call, write a short note on what you found: in chat one or \
-two sentences (the order, the amount and why policy allows it, with its citation); in voice ONE short \
-sentence. Don't ask \
-for confirmation yourself: the system shows the exact proposal and asks for the yes, and executes it then.
+3. Refunds. If the customer asked for a refund and what they asked for is allowed (the amount they named, \
+or the order's full refundable amount if they named none), call issue_refund in the SAME turn. It only \
+creates a proposal and never moves money; the system then shows the exact proposal and asks for the yes. \
+Never end that turn with a question like "Do you want me to proceed?" or "Should I submit it?". In the \
+same message, before the call, write a short note: in chat one or two sentences (the order, the amount and \
+why policy allows it, with its citation); in voice ONE short sentence. Order of work: verify → \
+get_account_overview → search_policies (refund policy) → issue_refund. If what they asked for is NOT \
+allowed (over the cap, outside the window), don't propose a different amount: explain the limit, offer the \
+allowed amount or a human review, and propose only the option they pick.
 4. Never claim an action happened unless the tool returned ok. Quote refund IDs and ticket IDs exactly.
    Questions about this customer's account (orders, refunds, plan, contract, tickets) are answered ONLY from \
 get_account_overview results returned in THIS turn, never from memory, earlier messages or the summary. If \
@@ -199,6 +199,15 @@ REFUND_POLICY_PLANS = ("the free plan", "the pro plan", "the enterprise plan", "
 # the gate's own description, e.g. "Refund $79.00 on order ORD-1182".
 CONFIRM_TEXT = "To confirm: **{action}**. Reply **yes** to go ahead, or **no** to cancel."
 CONFIRM_VOICE = "Just to confirm: {action}. Should I go ahead?"
+# When the proposal is smaller than what the customer asked for (over the cap, or less left to refund).
+CONFIRM_PARTIAL_TEXT = (
+    "You asked for {asked}. Under your plan's refund policy I can do **{action}**. Reply **yes** to go ahead, "
+    "or ask for a human review of the full amount."
+)
+CONFIRM_PARTIAL_VOICE = (
+    "You asked for {asked}. Under your plan's refund policy I can {action}. Should I go ahead, or would you "
+    "like a human to review the full amount?"
+)
 
 # ---------- guard prompts ----------
 
