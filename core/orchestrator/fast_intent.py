@@ -175,6 +175,12 @@ _TRIPWIRE = re.compile(
 )
 
 
+def status_question(text: str) -> bool:
+    """What happened on the customer's own account ("did you refund it?", "is it refunded?"): answered from a
+    live lookup, never from the policy docs. Applied to G1's flags too (it sometimes asks for a search)."""
+    return bool(_STATUS.search(text)) and not _REFUND_REQUEST.search(text)
+
+
 def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentResult | None:
     """The classifier's call when it is sure enough for this kind of intent, with the flags backed by rules;
     None means "ask G1". With an earlier agent message, short follow-ups that lean on it go to G1, which

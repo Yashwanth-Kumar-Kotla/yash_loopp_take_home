@@ -1234,7 +1234,7 @@ async def test_weak_system_search_does_not_escalate_the_model_searches_itself(po
     sid = await deps.store.create_session()
     await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
     deps.retriever = SequencedRetriever(["escalate", "answer"])  # type: ignore[assignment]
-    ev = await turn(deps, sid, "Did you do it or not?")
+    ev = await turn(deps, sid, "And how long do exports take?")
     assert await tickets(pool) == []
     assert llm.forced == ["search_policies"]  # the model searched with its own query
     assert [g.decision for g in of(ev, "guard") if g.layer == "G2"] == ["escalate", "answer"]
@@ -1396,3 +1396,18 @@ async def test_grounding_check_runs_in_chat_only(pool: asyncpg.Pool, mode: str, 
     ev = await turn(deps, sid, "How do refunds work on Pro?", mode=mode)
     assert any(g.layer == "G3" for g in of(ev, "guard")) is g3
     assert "$100" in text_of(ev)
+
+
+async def test_status_question_never_needs_policy_even_if_g1_says_so(pool: asyncpg.Pool) -> None:
+    """Production smoke: "Is it active? You just refunded it, right?" went to G1 (it leans on context), G1
+    flagged policy, the system searched those words and the middle-band answer escalated. A question about
+    what happened on the account is answered from the live lookup, not the policy docs."""
+    llm = FakeLLM(
+        [VERIFY, "You're verified.", "Yes, it was refunded."], intents=["in_scope", "in_scope+account+kb"]
+    )
+    deps = make_deps(pool, llm, band="verify")
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "I'm pro.priya@example.com, PIN 2222.")
+    ev = await turn(deps, sid, "Is it active? You just refunded it, right?")
+    assert "search_policies" not in [e.name for e in of(ev, "tool_start")]
+    assert await tickets(pool) == []

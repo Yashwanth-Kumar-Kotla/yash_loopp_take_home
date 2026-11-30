@@ -41,7 +41,7 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
-from core.orchestrator.fast_intent import FastIntent, decide
+from core.orchestrator.fast_intent import FastIntent, decide, status_question
 from core.orchestrator.guards import (
     IntentResult,
     check_grounding,
@@ -458,7 +458,7 @@ class _Turn:
         # Account questions are answered from a LIVE lookup made this turn, never from memory (spec: the
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
-        self.needs_kb = g1.needs_kb and intent == "in_scope"
+        self.needs_kb = g1.needs_kb and intent == "in_scope" and not status_question(self.text)
         if self.needs_kb and spec_search is not None and not self.searched:
             # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
             # model step

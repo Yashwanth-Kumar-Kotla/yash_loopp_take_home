@@ -62,6 +62,9 @@ async def chat(c: httpx.AsyncClient, sid: str, text: str) -> Turn:
     return t
 
 
+# Connection failures on the caller's network never reach the server, so retrying them is safe.
+RETRY = httpx.AsyncHTTPTransport(retries=5)
+
 SCENARIOS: dict[str, list[str]] = {
     "general policy, no verification": ["How much can I get refunded on the Pro plan?"],
     "off-topic decline": ["Explain RAG to me"],
@@ -188,7 +191,7 @@ async def main() -> int:
     p.add_argument("--only", default="")
     a = p.parse_args()
     rows, failed = [], 0
-    async with httpx.AsyncClient(base_url=a.api) as c:
+    async with httpx.AsyncClient(base_url=a.api, transport=RETRY, timeout=60) as c:
         # Start from the seeded demo data: refunds left by an earlier run make "refund my order" correctly
         # say "already refunded", which would read as a failure here (and confuse anyone trying the demo).
         await c.post("/demo/reset")
@@ -225,7 +228,7 @@ async def main() -> int:
                             len(t.tools),
                         )
                     )
-    async with httpx.AsyncClient(base_url=a.api) as c:
+    async with httpx.AsyncClient(base_url=a.api, transport=RETRY, timeout=60) as c:
         await c.post("/demo/reset")  # leave the demo clean for the next person
     print("\n| scenario | ttft ms | total ms | cost $ | tools |\n|---|---|---|---|---|")
     for r in rows:
