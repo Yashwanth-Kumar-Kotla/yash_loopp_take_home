@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import uuid
 from collections.abc import AsyncIterable
 from contextlib import aclosing
@@ -72,8 +73,10 @@ def prewarm(proc: JobProcess) -> None:
     )
 
 
-# 2 pre-warmed processes: no cold start on the first call, without the default 10 processes' RAM
-server = AgentServer(setup_fnc=prewarm, num_idle_processes=2)
+# One pre-warmed process: the first call has no cold start, without the default 10 processes' RAM. Measured:
+# main ~150 MB + turn-detector inference process ~580 MB + ~250 MB per job process, so the worker needs a
+# 2 GB container. VOICE_IDLE_PROCESSES raises the warm pool on bigger machines.
+server = AgentServer(setup_fnc=prewarm, num_idle_processes=int(os.environ.get("VOICE_IDLE_PROCESSES", "1")))
 
 
 class SupportAgent(Agent):

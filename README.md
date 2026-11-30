@@ -2,7 +2,7 @@
 
 A customer support agent for a made-up SaaS product, Nimbus Workspace. You can chat with it or talk to it, and both modes share one brain, one memory and one set of guardrails. It answers policy questions from a knowledge base with citations, verifies who you are, chains tools to look up your account and issue refunds within policy, and hands you to a human when it cannot answer safely. Every step is traced, timed and costed in an observability drawer.
 
-- **Live demo:** _added after deploy_
+- **Live demo:** https://nimbus-support.vercel.app (API: https://api-production-92d6238a.up.railway.app/healthz)
 - **Loom walkthrough (4 min):** _added after recording_
 
 | Requirement in the brief | Where it lives |
@@ -334,6 +334,27 @@ Open http://localhost:3000. If the API is not on `localhost:8000`, set `NEXT_PUB
 **Demo customers** (header menu): Priya `pro.priya@example.com` / 2222 (Pro), Eli `ent.eli@example.com` / 3333 (Enterprise), Omar `pro.expired.omar@example.com` / 4444 (expired contract), Sam `suspended.sam@example.com` / 5555 (suspended), Fiona `free.fiona@example.com` / 1111 (Free).
 
 A step-by-step script covering every requirement is in [docs/E2E_TEST_PLAN.md](docs/E2E_TEST_PLAN.md), and a voice script is in [docs/voice-test-script.md](docs/voice-test-script.md).
+
+## Deploy
+
+The live demo runs on three hosts. Each piece is deployed from this repo with the providers' CLIs.
+
+| Piece | Host | Notes |
+|---|---|---|
+| Web app (`apps/web`) | Vercel | `NEXT_PUBLIC_API_URL` points at the API. `vercel deploy --prod` from `apps/web`. |
+| API | Railway service `api` | Dockerfile `services/api/Dockerfile`. Health check `/healthz`. `CORS_ORIGINS` is the Vercel domain. |
+| Voice worker | Railway service `voice` | Dockerfile `services/voice_agent/Dockerfile`, 2 GB memory limit (see below). No public port; it dials out to LiveKit. |
+| Database | Railway Postgres 18 | Railway's image ships pgvector 0.8. Both services get `DATABASE_URL=${{Postgres.DATABASE_URL}}`. |
+| Media | LiveKit Cloud | The API mints room tokens; the worker registers as `support-agent`. |
+
+Railway no longer reads `railway.json` files per service, so the build and deploy settings are set on each service instead:
+
+- **api:** pre-deploy command `sh -c "uv run --no-sync python -m core.db.migrate --seed && uv run --no-sync python -m core.rag.ingest"`. Both steps are idempotent: the schema and seed apply once, and ingest skips any document whose fingerprint (text, chunker version, embedding model) is unchanged, so a redeploy makes no embedding calls. Restart on failure.
+- **voice:** restart always. The image bakes in the VAD and turn-detector weights, so a cold start downloads nothing.
+
+Deploy a code change with `railway up -s api` or `railway up -s voice`. `railway service redeploy` replays the previous deployment with its old settings, so use `railway up` after changing a service setting.
+
+**Why the voice worker needs 2 GB.** Measured per process: main worker about 150 MB, the end-of-turn model's inference process about 580 MB (the English and multilingual models are the same size; most of it is the ONNX runtime), and about 250 MB for each call process with its own VAD and database pool. With one pre-warmed call process it idles at about 1.4 GB. On a 1 GB limit it was killed in a restart loop. `VOICE_IDLE_PROCESSES` sets the warm pool (default 1).
 
 ---
 
