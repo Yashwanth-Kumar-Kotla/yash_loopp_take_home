@@ -1,5 +1,7 @@
 # Nimbus Support Agent
 
+[![CI](https://github.com/Yashwanth-Kumar-Kotla/yash_loopp_take_home/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashwanth-Kumar-Kotla/yash_loopp_take_home/actions/workflows/ci.yml)
+
 A customer support agent for a made-up SaaS product, Nimbus Workspace. You can chat with it or talk to it, and both modes share one brain, one memory and one set of guardrails. It answers policy questions from a knowledge base with citations, verifies who you are, chains tools to look up your account and issue refunds within policy, and hands you to a human when it cannot answer safely. Every step is traced, timed and costed in an observability drawer.
 
 - **Live demo:** https://nimbus-support.vercel.app (API: https://api-production-92d6238a.up.railway.app/healthz)
@@ -90,7 +92,7 @@ I used LiveKit Agents because the brief asks for UDP media, real barge-in and tu
 flowchart TD
   U["Customer message (typed or spoken)"] --> Lock["Session lock + identity-switch check"]
   Lock --> Par{{"In parallel"}}
-  Par --> G1["G1 scope classifier<br/>intent, needs_account, needs_kb"]
+  Par --> G1["G1 scope: local classifier (~1 ms),<br/>gpt-4.1-mini only when unsure"]
   Par --> Spec["Speculative knowledge search"]
   Par --> Pre["Speculative first model step<br/>(tool calls held until G1 says in scope)"]
   G1 -- "off topic / abusive" --> Decline["Fixed decline copy<br/>no tools, no ticket"]
@@ -113,9 +115,9 @@ The model decides which tools to call. Code decides whether it is allowed to. Th
 
 | Layer | What it checks | When it fails |
 |---|---|---|
-| **G1 scope** | A fast classifier (gpt-4.1-mini) tags intent and whether the turn needs account data or the knowledge base | Off topic or abusive: fixed decline text, no tools, no ticket |
+| **G1 scope** | Tags intent and whether the turn needs account data or the knowledge base. A local classifier decides clear turns in ~1 ms; gpt-4.1-mini (hedged) decides the rest, and always anything that tries to change the rules. Plain greetings, thanks and goodbyes get fixed copy | Off topic or abusive: fixed decline text, no tools, no ticket |
 | **G2 retrieval confidence** | `0.7·similarity + 0.3·margin + keyword agreement`, thresholds calibrated on 44 questions | Below 0.40: ticket to a human (`low_confidence`) |
-| **G3 grounding** | Each claim in the draft must be supported by a cited chunk (verify band only) | Unsupported: ticket. It fails closed, so a verifier outage escalates instead of guessing. |
+| **G3 grounding** | Each claim in the draft must be supported by a cited chunk (verify band, chat only; see trade-offs) | Unsupported: ticket. It fails closed, so a verifier outage escalates instead of guessing. |
 | **G4 citations** | Policy answers must cite `[c1]`-style chunk tags | Missing citation counts as unsupported |
 | **G5 policy gate** | Deterministic preconditions on every tool | Structured error the model must explain; escalation offered |
 | **Live data rule** | Account questions need verification **and** a fresh `get_account_overview` this turn | An answer from memory is discarded, never shown |
@@ -187,12 +189,27 @@ The main demo chain, from one message ("Hi, I'm pro.priya@example.com, PIN 2222.
 
 - **One agent.** `SupportAgent.llm_node` hands the transcript to `run_turn`, and the step events travel to the browser on the LiveKit data channel. The same reducer drives the chat rail, citations, guard badges and banners in both modes.
 - **Barge-in is safe.** An interrupted reply keeps its facts (verification, pending confirmation), the history stores only what was heard and marks it interrupted, and a confirmed refund still commits once.
-- **Speech-specific rules.** Emails are read back and confirmed before verification, because STT mishears them. Spoken numbers like "two two two two" are normalised. Voice answers are two sentences with no markdown and no citations read aloud.
-- **Gaps are not silent.** If no words are ready 0.4 s into a tool step, the agent says a short, tool-aware filler ("Let me pull up your account.").
+- **Speech-specific rules.** Spoken emails become written ones before the agent sees them ("pro dot priya at example dot com" → `pro.priya@example.com`), and text-to-speech says them, order IDs and refund IDs the spoken way while the screen keeps the written form. Verification runs at once; if it doesn't match, the agent says which email it heard. A pause mid-email or mid-PIN doesn't end the turn. Voice answers are short, with no markdown and no citations read aloud.
+- **Fillers only while work runs.** A short filler ("Let me pull up your account.") plays only while a tool or the model-based scope check is running, 0.8 s in. Fast turns never get one: a filler is audio the answer has to queue behind.
 - **Bounded cost.** 5-minute cap per voice session, a nudge after 15 s of silence, hang up at 60 s, voice tokens rate limited.
 - **Preemptive generation is off.** `llm_node` cannot tell a speculative run from a real one, and a speculative run must never write. It costs about 0.2 to 0.4 s per turn, which I chose over the risk.
 
-Measured voice medians from live calls (17 turns): end of turn 460 ms, scope check 617 ms, model step 557 ms, TTS first byte 230 ms.
+### Voice latency budget
+
+Measured on 38 production voice turns, from the moment the customer stops talking (`scripts/latency_probe.py` reads the server's own spans):
+
+| Stage | p50 | p95 | What changed |
+|---|---|---|---|
+| End of turn (VAD + speech-to-text final + turn model) | 625 ms | 1,610 ms | Endpointing 0.4 → 0.3 s; the turn model is warmed during the greeting (its first prediction had timed out at 3 s) |
+| G1 scope check | 811 ms | 1,500 ms | Clear turns: ~1 ms on the local classifier; the rest hedged (p95 1.10 s) |
+| Model first token (gpt-5.4-mini) | 580 ms | 1,076 ms | Unchanged: the floor with this provider |
+| Text-to-speech first audio (Cartesia) | 98 ms | 131 ms | Unchanged |
+| Waits nobody asked for | 210 ms | 1,281 ms | Removed: speech no longer waits on screen updates or trace writes |
+| Grounding check in voice | +0.9 s on 3 turns | | Removed in voice (chat keeps it) |
+| Email read-back | one extra turn | | Removed: verify at once, say the heard email only on a mismatch |
+| **Customer stops → first word of the answer** | **2.19 s** | **5.16 s** | |
+
+After these changes, in production: greetings, thanks and goodbyes answer in **~35 ms**, "what's your name?" in **22 ms**, a human handoff in **75 ms**, and chat first token p50 is **1.07 s** (was 1.42 s). With OpenAI's first token at ~0.58 s the voice floor is about 1.1–1.3 s; under 1 s needs a faster provider (Groq, Cerebras) or speech-to-speech, both noted under trade-offs.
 
 ---
 
@@ -278,7 +295,10 @@ Costs are estimates from list prices in [pricing.yaml](pricing.yaml).
 - **gpt-5.4-mini for the agent, gpt-4.1-mini for guards.** Picked by benchmark for time to first token and tool-call accuracy, not by name.
 - **One speculative search per in-scope question.** It costs one embedding call when the turn did not need it, and saves a full model step when it did.
 - **Preemptive voice generation off.** Safer writes over ~0.3 s of voice latency.
-- **G3 only in the verify band.** Confident answers stream immediately and are not claim-checked. Next step: check them after display and flag them in the drawer.
+- **G3 only in the verify band, and only in chat.** Confident answers stream immediately and are not claim-checked. In voice the grounding check held whole answers for 3.6–4.5 s, so voice relies on the similarity threshold (the brief asks for "a threshold and/or a secondary check"). On the eval set that leaves 2 of 24 out-of-scope questions (Enterprise-only topics asked from a lower tier) without the second check in voice; they still only see tier-filtered docs.
+- **No email read-back before verifying.** It cost a full extra turn. A misheard email now costs a PIN attempt (3 before lockout), and the failure message says which email was heard so the customer can correct it.
+- **A local intent classifier in front of G1.** Trained on ~1,650 synthetic messages labeled by G1 itself, with conservative per-intent confidence bars; G1 still runs in the background on every decided turn ("G1 shadow" in the trace) so disagreement is visible. Rule-override wording always goes to G1.
+- **Faster than ~1 s would need a different model path.** Groq or Cerebras cut model first token to roughly 0.1–0.2 s but open models are weaker at multi-step tool calling; speech-to-speech (OpenAI Realtime) is faster still but gives up holding answers for checks. Both are measured experiments for later, not changes for the deadline.
 - **Mock login.** Email plus a 4-digit PIN, with the PINs shown in the demo customer picker. A real deployment would use the product's own sign-in.
 - **Traces poll Postgres every 0.5 s.** Simple and works across both processes. At scale I would move to LISTEN/NOTIFY or export to OpenTelemetry or Langfuse.
 - **In-memory rate limiter.** Correct for one API instance. More instances would need Redis.
@@ -387,14 +407,14 @@ uv run python scripts/e2e_smoke.py
 
 | Suite | What it covers |
 |---|---|
-| `pytest` (239 tests) | Orchestrator routing and guards, the policy gate, idempotency and concurrency, chunker and retrieval, memory, voice bridge and metrics, API routes, rate limits, redaction |
-| `vitest` (29 tests) | Chat reducer, SSE parser, trace grouping for the drawer |
+| `pytest` (378 tests) | Orchestrator routing and guards, the policy gate, idempotency and concurrency, chunker and retrieval, memory, voice bridge and metrics, API routes, rate limits, redaction |
+| `vitest` (31 tests) | Chat reducer, SSE parser, trace grouping for the drawer |
 | `e2e_smoke.py` (14 scenarios) | Real models against the local stack; asserts behaviour (tools called, guard decisions, tickets), not wording |
 | `eval_guardrails.py` | Retrieval hit@5 and threshold calibration |
 | `bench_ttft.py`, `bench_g1.py` | Model choice for the agent and the guard |
-| `perf_report.py` | Latency per stage, slowest turns, cost and guard decisions from the trace store |
+| `perf_report.py`, `latency_probe.py` | Latency per stage (p50/p95 per component from the server's own spans), slowest turns, cost and guard decisions |
 
-Python is checked with `ruff` and `mypy --strict`; the web app with `tsc` and `eslint`.
+Python is checked with `ruff` and `mypy --strict`; the web app with `tsc` and `eslint`. GitHub Actions runs all of it on every push (`.github/workflows/ci.yml`), with a pgvector Postgres for the database tests.
 
 ---
 
@@ -404,7 +424,7 @@ Python is checked with `ruff` and `mypy --strict`; the web app with `tsc` and `e
 apps/web/              Next.js console: chat, voice panel, step rail, observability drawer
 services/api/          FastAPI: /sessions /chat /voice/token /traces, rate limits, chaos flags
 services/voice_agent/  LiveKit worker: VAD, STT, turn detection, TTS, llm_node → run_turn
-core/orchestrator/     run_turn, guards G1–G3, prompts and fixed copy
+core/orchestrator/     run_turn, guards G1–G3, local intent classifier, speech helpers, prompts and fixed copy
 core/tools/            tool schemas, implementations, policy gate (G5)
 core/rag/              chunker, ingest, embeddings, hybrid retriever, confidence
 core/memory/           sessions, messages, rolling summary, turn locks
