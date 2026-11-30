@@ -85,3 +85,22 @@ describe("groupByTurn", () => {
     expect(turns[0].costUsd).toBeCloseTo(0.0006, 6);
   });
 });
+
+describe("firstAudio", () => {
+  it("counts from end of speech to the first audio, filler included", async () => {
+    const { firstAudio } = await import("./traces");
+    const [t] = groupByTurn([
+      span("v", "eou", "end of turn", 0, 500),
+      span("v", "turn", "turn", 500, 1800),
+      span("v", "tts", "first speech", 500, 350, { filler: true }),
+      span("v", "tts", "text-to-speech", 850, 600, { ttfb_ms: 100 }),
+    ]);
+    expect(firstAudio(t)).toEqual({ ms: 950, filler: true }); // 500 end of turn + 350 filler + 100 synth
+  });
+
+  it("is undefined for chat turns", async () => {
+    const { firstAudio } = await import("./traces");
+    const [t] = groupByTurn([span("c", "turn", "turn", 0, 900, { ttft_ms: 700 })]);
+    expect(firstAudio(t)).toBeUndefined();
+  });
+});

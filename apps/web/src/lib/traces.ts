@@ -139,3 +139,18 @@ export function groupByTurn(spans: Span[]): TurnTrace[] {
   }
   return turns.sort((a, b) => a.startedAt - b.startedAt);
 }
+
+// Voice: from the moment the customer stopped speaking to the moment the agent's voice starts, filler or
+// answer. "first speech" is when the first words went to text-to-speech; add text-to-speech's own first-byte
+// time. Measured from the end-of-turn bar, which starts when speech ended.
+export function firstAudio(t: TurnTrace): { ms: number; filler: boolean } | undefined {
+  const speech = t.bars.find((b) => b.kind === "tts" && b.name === "first speech");
+  if (!speech) return undefined;
+  const handedOff = speech.offsetMs + speech.durationMs;
+  const synth = t.bars.find(
+    (b) => b.kind === "tts" && b.name !== "first speech" && typeof b.attrs.ttfb_ms === "number" && b.offsetMs >= speech.offsetMs,
+  );
+  const start = t.bars.find((b) => b.kind === "eou")?.offsetMs ?? t.bars.find((b) => b.kind === "turn")?.offsetMs ?? 0;
+  const ttfb = synth ? (synth.attrs.ttfb_ms as number) : 0;
+  return { ms: handedOff + ttfb - start, filler: speech.attrs.filler === true };
+}

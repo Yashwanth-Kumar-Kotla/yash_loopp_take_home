@@ -150,7 +150,21 @@ class SupportAgent(Agent):
                     preemptive=False,
                     deps=self.deps,
                 )
-                speech = events_to_speech(run_turn(ctx, text), self.publish, turn_id=turn_id, user_text=text)
+                tracer = Tracer(self.session_id, turn_id, [db_sink(self.deps.pool)])
+
+                async def first_speech(ms: float, filler: bool) -> None:
+                    # "first audio" in the drawer = this + text-to-speech's own first-byte time
+                    await tracer.record_external(
+                        "tts", "first speech", duration_ms=ms, attrs={"filler": filler}
+                    )
+
+                speech = events_to_speech(
+                    run_turn(ctx, text),
+                    self.publish,
+                    turn_id=turn_id,
+                    user_text=text,
+                    on_first_speech=first_speech,
+                )
                 # aclosing: on barge-in LiveKit closes us; close the bridge (and run_turn) right away.
                 async with aclosing(speech) as pieces:  # type: ignore[type-var]
                     async for piece in pieces:

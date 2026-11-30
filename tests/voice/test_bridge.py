@@ -339,3 +339,30 @@ def test_customer_words_since_the_agent_last_spoke_are_joined() -> None:
     said.append(("assistant", "I heard pro.priya@example.com. Is that right?"))
     said.append(("user", "Yes."))
     assert customer_turn(said) == "Yes."
+
+
+async def test_first_speech_is_reported_once_with_whether_it_was_a_filler() -> None:
+    """Time to first audio: the moment the first words (filler or answer) go to text-to-speech."""
+    seen: list[tuple[float, bool]] = []
+
+    async def first(ms: float, filler: bool) -> None:
+        seen.append((ms, filler))
+
+    out = await collect(
+        events_to_speech(
+            scripted(0.1, TokenEvent(text="Hi there."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            idle_filler_after_s=0.03,
+            on_first_speech=first,
+        )
+    )
+    assert out[0].strip() in prompts.FILLER_GENERIC
+    assert len(seen) == 1 and seen[0][1] is True and 20 <= seen[0][0] < 90
+
+
+def test_generic_filler_comes_at_a_third_of_a_second() -> None:
+    from services.voice_agent.bridge import IDLE_FILLER_AFTER_S
+
+    assert IDLE_FILLER_AFTER_S == 0.35

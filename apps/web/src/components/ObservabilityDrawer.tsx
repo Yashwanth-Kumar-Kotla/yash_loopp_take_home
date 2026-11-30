@@ -3,7 +3,7 @@
 // and every guardrail decision. Fed live by /traces (chat and voice turns alike).
 import { useEffect, useMemo, useState } from "react";
 import type { Span } from "@/lib/events";
-import { groupByTurn, type Bar, type PromptMessage, type TurnTrace } from "@/lib/traces";
+import { firstAudio, groupByTurn, type Bar, type PromptMessage, type TurnTrace } from "@/lib/traces";
 
 const KIND_COLOR: Record<Bar["kind"], string> = {
   turn: "var(--ink)",
@@ -137,9 +137,11 @@ export function ObservabilityDrawer({ spans, live, onClose }: { spans: Span[]; l
 
 function Summary({ t }: { t: TurnTrace }) {
   const ttft = firstTokenMs(t);
+  const audio = firstAudio(t);
   const cells: [string, string][] = [
-    ["end to end", ms(t.totalMs)],
-    ["first token", ttft !== undefined ? ms(ttft) : "–"],
+    // voice: when the customer first hears the agent (a filler counts), next to when the answer itself starts
+    audio ? [audio.filler ? "first audio · filler" : "first audio", ms(audio.ms)] : ["end to end", ms(t.totalMs)],
+    [audio ? "first answer word" : "first token", ttft !== undefined ? ms(ttft) : "–"],
     ["tokens", `${t.tokens.input + t.tokens.output}`],
     ["est. cost", usd(t.costUsd)],
   ];

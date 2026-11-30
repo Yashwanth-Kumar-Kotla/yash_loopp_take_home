@@ -24,8 +24,10 @@ Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # filler timed from the tool's start came too late and the customer spoke into the silence.
 FILLER_AFTER_S = 0.4
 # Live call: no tool had started yet (scope check up to 1.5 s), so no filler played and the customer heard
-# 2-8 s of silence after they stopped talking. Any turn still silent at 0.75 s now gets a generic filler.
-IDLE_FILLER_AFTER_S = 0.75
+# 2-8 s of silence after they stopped talking. Any turn still silent at 0.35 s gets a generic filler: about
+# 0.45 s to first audio after the end-of-turn decision (speech starts ~0.1 s after the text), while replies
+# that start sooner skip it.
+IDLE_FILLER_AFTER_S = 0.35
 _DONE = object()
 _generic = itertools.cycle(prompts.FILLER_GENERIC)
 
@@ -38,6 +40,7 @@ async def events_to_speech(
     user_text: str,
     filler_after_s: float = FILLER_AFTER_S,
     idle_filler_after_s: float = IDLE_FILLER_AFTER_S,
+    on_first_speech: Callable[[float, bool], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
     async def send(event: dict[str, Any]) -> None:
         with contextlib.suppress(Exception):  # a UI glitch must never break the spoken reply
@@ -61,6 +64,17 @@ async def events_to_speech(
     spoke = filler_done = False
     last_tool: str | None = None
     held = ""  # the tail of the reply that isn't a whole word yet
+    reported = False
+
+    async def first_speech(*, filler: bool) -> None:
+        """Time to first audio: the first words, filler or answer, handed to text-to-speech (once)."""
+        nonlocal reported
+        if reported or on_first_speech is None:
+            return
+        reported = True
+        with contextlib.suppress(Exception):  # metrics must never break the spoken reply
+            await on_first_speech((loop.time() - started) * 1000, filler)
+
     try:
         while True:
             waiting = not spoke and not filler_done
@@ -71,6 +85,7 @@ async def events_to_speech(
             except TimeoutError:
                 filler_done = True
                 filler = prompts.FILLER.get(last_tool or "") if last_tool else None
+                await first_speech(filler=True)
                 yield (filler or next(_generic)) + " "
                 continue
             if item is _DONE:
@@ -91,14 +106,18 @@ async def events_to_speech(
                 cut = max(held.rfind(" "), held.rfind("\n")) + 1
                 if cut:
                     piece, held = held[:cut], held[cut:]
+                    await first_speech(filler=False)
                     yield speakable(piece)
             elif ev.type == "error":
                 spoke = True
                 if held:
+                    await first_speech(filler=False)
                     yield speakable(held)
                     held = ""
+                await first_speech(filler=False)
                 yield ev.user_message
         if held:
+            await first_speech(filler=False)
             yield speakable(held)
     finally:
         # Barge-in or end of turn: cancel the pump, which closes run_turn and runs its cleanup
