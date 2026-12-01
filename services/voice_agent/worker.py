@@ -45,7 +45,7 @@ from services.voice_agent.metrics import PendingSpans, to_span
 log = logging.getLogger("voice")
 AGENT_NAME = get_settings().voice_agent_name
 EVENTS_TOPIC = "agent-events"
-MAX_SESSION_S = 300  # spec: 5 voice minutes per session (cost + free-tier minutes)
+MAX_SESSION_S = 600  # 10 voice minutes per session: a cost guard that a thorough test call doesn't hit
 AWAY_HANGUP_S = 45  # after the 15 s "away" nudge → 60 s of silence in total
 
 # Speech-to-text heard "pro dot Priya" as "pro dot pia", so the demo names and email dictation are hinted.

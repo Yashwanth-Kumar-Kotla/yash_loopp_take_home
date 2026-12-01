@@ -191,7 +191,7 @@ The main demo chain, from one message ("Hi, I'm pro.priya@example.com, PIN 2222.
 - **Barge-in is safe.** An interrupted reply keeps its facts (verification, pending confirmation), the history stores only what was heard and marks it interrupted, and a confirmed refund still commits once.
 - **Speech-specific rules.** Spoken emails become written ones before the agent sees them ("pro dot priya at example dot com" → `pro.priya@example.com`), and text-to-speech says them, order IDs and refund IDs the spoken way while the screen keeps the written form. Verification runs at once; if it doesn't match, the agent says which email it heard. A pause mid-email or mid-PIN doesn't end the turn. Voice answers are short, with no markdown and no citations read aloud.
 - **Fillers only while work runs.** A short filler ("Let me pull up your account.") plays only while a tool or the model-based scope check is running, 0.8 s in. Fast turns never get one: a filler is audio the answer has to queue behind.
-- **Bounded cost.** 5-minute cap per voice session, a nudge after 15 s of silence, hang up at 60 s, voice tokens rate limited.
+- **Bounded cost.** 10-minute cap per voice session, a nudge after 15 s of silence, hang up at 60 s, voice tokens rate limited.
 - **Preemptive generation is off.** `llm_node` cannot tell a speculative run from a real one, and a speculative run must never write. It costs about 0.2 to 0.4 s per turn, which I chose over the risk.
 
 ### Voice latency budget
@@ -283,7 +283,7 @@ A turn that needs tools waits on two model calls in a row: the scope check and t
 
 The p95 is mostly single slow OpenAI calls. Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24% ([docs/bench.md](docs/bench.md)).
 
-What keeps cost down: a small model for the guard checks, a byte-stable system prompt so OpenAI bills repeats at the cached rate, `reasoning_effort=none`, G3 only in the middle band, a rolling summary instead of the whole history, a 60k token budget per session, an embedding cache, and declines that never reach the main model.
+What keeps cost down: a small model for the guard checks, a byte-stable system prompt so OpenAI bills repeats at the cached rate, `reasoning_effort=none`, G3 only in the middle band, a rolling summary instead of the whole history, a 200k token budget per session, an embedding cache, and declines that never reach the main model.
 
 Costs are estimates from list prices in [pricing.yaml](pricing.yaml).
 

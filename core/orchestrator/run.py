@@ -65,7 +65,8 @@ log = logging.getLogger("orchestrator")
 MAX_STEPS = 6
 FIRST_TOKEN_TIMEOUT_S = {"text": 8.0, "voice": 4.0}
 TURN_TIMEOUT_S = {"text": 20.0, "voice": 12.0}
-TOKEN_BUDGET = 60_000
+# Per-session cost guard. 60k cut off a thorough tester after 24 turns; 200k is ~80 turns, ~$0.05 at most.
+TOKEN_BUDGET = 200_000
 POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
