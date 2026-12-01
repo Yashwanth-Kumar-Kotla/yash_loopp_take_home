@@ -217,8 +217,9 @@ def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
         turn_handling=TurnHandlingOptions(
             turn_detection=turn_detector,  # end-of-turn model: words, not just silence
             # 0.3 s: the end-of-turn model still holds back on unfinished sentences, and a pause mid-email
-            # or mid-PIN is joined with the rest (bridge.customer_turn)
-            endpointing={"mode": "fixed", "min_delay": 0.3, "max_delay": 3.0},
+            # or mid-PIN is joined with the rest (bridge.customer_turn). 1.5 s cap: longer than a normal
+            # thinking pause, and at 3.0 s a wrong "not finished" guess left callers in silence
+            endpointing={"mode": "fixed", "min_delay": 0.3, "max_delay": 1.5},
             interruption={
                 "enabled": True,
                 "mode": "vad",  # self-contained barge-in detection (no extra hosted service)

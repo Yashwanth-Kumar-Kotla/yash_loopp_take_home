@@ -79,7 +79,7 @@ I used LiveKit Agents because the brief asks for UDP media, real barge-in and tu
 | Layer | LiveKit provides | Built or tuned here |
 |---|---|---|
 | Transport | WebRTC, SFU, TURN, reconnects | One room per session, short-lived scoped tokens, agent dispatch |
-| VAD and end of turn | Silero plugin, multilingual turn-detector model | Endpointing 0.4 to 3.0 s, interruption needs 0.5 s **and** 2 words (stops speaker echo from cutting the agent off) |
+| VAD and end of turn | Silero plugin, multilingual turn-detector model | Endpointing 0.3 to 1.5 s, interruption needs 0.5 s **and** 2 words (stops speaker echo from cutting the agent off) |
 | STT and TTS | Deepgram and Cartesia plugins | Model choice, keyterms for emails and product words, sentence streaming |
 | Barge-in | Interruption events, false-interruption resume | History keeps only the words the customer actually heard; a confirmed refund still commits exactly once |
 | **Reasoning** | An `llm_node` hook | **The whole orchestrator: tools, policy gate, guardrails, RAG, memory, tracing** |
@@ -200,15 +200,28 @@ Measured on production voice calls from the server's own spans, timed from the m
 
 | Stage | Before p50 / p95 | Now p50 / p95 | What changed |
 |---|---|---|---|
-| End of turn (VAD + speech-to-text final + turn model) | 625 / 1,610 ms | 680 / 3,001 ms | Endpointing 0.4 → 0.3 s; the turn model is warmed during the greeting. The p95 is the turn model waiting (up to 3 s) when someone pauses mid-sentence |
+| End of turn (VAD + speech-to-text final + turn model) | 625 / 1,610 ms | 680 / 3,001 ms | Endpointing 0.4 → 0.3 s; the turn model is warmed during the greeting. The p95 is the turn model waiting out its cap when it judged a sentence unfinished (7 of 62 turns waited over 1.5 s). The cap is now 1.5 s instead of 3.0 s |
 | G1 scope check | 811 / 1,500 ms | 675 / 1,055 ms as a model call; ~1 ms on the local classifier | Clear turns go to the local classifier (21 of 56 voice turns; spoken follow-ups that lean on the last message still go to G1); the model call is hedged |
 | Model first token (gpt-5.4-mini) | 580 / 1,076 ms | 561 / 832 ms | The floor with this provider |
 | Text-to-speech first audio (Cartesia) | 98 / 131 ms | 100 / 126 ms | |
 | Waits nobody asked for | 210 / 1,281 ms | removed | Speech no longer waits on screen updates or trace writes |
 | Grounding check in voice | +0.9 s on 3 turns | off the critical path | Checked after speaking, shown in the drawer |
 | Email read-back | one extra turn | removed | Verify at once; say the heard email only on a mismatch |
-| **Customer stops → first sound** (filler or answer) | not measured | **1.52 s / 3.6 s** | Fillers play only while a tool or a model check runs |
+| **Customer stops → first sound** (filler or answer) | not measured | **1.52 s / 3.62 s** | Fillers play only while a tool or a model check runs |
 | **Customer stops → first word of the answer** | **2.19 s / 5.16 s** | **2.01 s / 4.13 s** | |
+
+The end-to-end numbers mix two things: how long the agent listens before deciding the customer is done, and how long the agent then takes. They are split here, from the same 62 turns (56 with an answer). The test calls leaned on refunds and account lookups, so tool turns are over-represented compared with everyday traffic.
+
+| Part | p50 | p95 |
+|---|---|---|
+| Listening: customer stops → agent decides they're done (3.0 s cap, measured) | 0.68 s | 3.00 s |
+| Agent: decision → first word heard, all turns | 1.06 s | 2.52 s |
+| Agent: simple questions (no tools, 27 turns) | 0.86 s | 1.77 s |
+| Agent: tool turns (verify, account, refund; 29 turns) | 1.37 s | 3.05 s |
+| Customer stops → first sound, with the new 1.5 s cap (projected) | 1.52 s | 2.51 s |
+| Customer stops → first word of the answer, with the 1.5 s cap (projected) | 2.01 s | 3.81 s |
+
+The projected rows replay the same turns with any listening wait over 1.5 s cut to 1.5 s; they are not yet measured on new calls. The answer p95 stays near 3.8 s because of the multi-step refund turns and three turns with 1.1–1.7 s between the end-of-turn decision and the turn starting (session load and lock, not yet broken out as its own span).
 
 Turns the system answers itself are much faster: greetings, thanks, goodbyes, "what's your name?" and a human handoff take ~20–75 ms on the server (~0.7 s after the customer stops, most of it end-of-turn detection). In chat, first token p50 is **0.67–0.98 s** (was 1.42 s). The answer path is still two model calls on many voice turns (G1, then the answer), so the floor with OpenAI is about 1.1–1.3 s; under 1 s needs a faster provider (Groq, Cerebras) or speech-to-speech, both noted under trade-offs.
 
