@@ -565,7 +565,7 @@ class _Turn:
                     return
                 if call_name == "verify_customer" and self.facts.verified_customer_id:
                     # Just verified: run the lookups this turn needs ourselves instead of spending a model
-                    # step on each (live traces: ~0.66 s per step). The search now sees the customer's tier,
+                    # step on each (~0.66 s per step). The search now sees the customer's tier,
                     # and it starts before the account lookup so the two reads overlap.
                     search = self._start_search() if self.needs_kb and not self.searched else None
                     if self.needs_account and not self.account_checked:
@@ -770,9 +770,9 @@ class _Turn:
             self.cite_map = {c["cite"]: c["id"] for c in self.last_chunks}
             yield GuardEvent(layer="G2", decision=band, score=conf)
             if band == "escalate" and precomputed is not None and not self.kb_forced:
-                # The SYSTEM's guess at a query (the customer's own words) came back weak. Live call: "Did you
-                # do it or not?" escalated on exactly that. Let the model search with its own query instead;
-                # only a weak result from that search escalates.
+                # The system's own guess at a query (the customer's words, e.g. "did you do it or not?")
+                # came back weak. That says little about the question, so the model searches with its own
+                # query; only a weak result from that search escalates.
                 self.searched = False
                 self.kb_forced = True
                 self.force_tool = "search_policies"

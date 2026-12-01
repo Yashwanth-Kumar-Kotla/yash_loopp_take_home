@@ -1,3 +1,5 @@
+"""Voice tokens: a short-lived LiveKit token for the session's room, with the agent dispatched into it."""
+
 import json
 import uuid
 from datetime import timedelta

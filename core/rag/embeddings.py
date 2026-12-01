@@ -1,3 +1,5 @@
+"""Embeddings for ingest and search, with an in-process cache so a repeated query skips the API call."""
+
 from collections import OrderedDict
 from typing import Protocol
 

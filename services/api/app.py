@@ -1,3 +1,5 @@
+"""The FastAPI app: routes, CORS, and the dependency graph built once per process."""
+
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager

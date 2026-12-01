@@ -1,3 +1,5 @@
+"""The asyncpg connection pool. Connections decode JSONB to Python objects; vectors go as text literals."""
+
 import json
 
 import asyncpg

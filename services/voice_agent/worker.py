@@ -48,7 +48,7 @@ EVENTS_TOPIC = "agent-events"
 MAX_SESSION_S = 300  # spec: 5 voice minutes per session (cost + free-tier minutes)
 AWAY_HANGUP_S = 45  # after the 15 s "away" nudge → 60 s of silence in total
 
-# Live call: "pro dot Priya" was heard as "pro dot pia". The demo names and "dot"/"at" dictation are hinted.
+# Speech-to-text heard "pro dot Priya" as "pro dot pia", so the demo names and email dictation are hinted.
 STT_KEYTERMS = [
     "Nimbus",
     "Nimbus Workspace",
@@ -86,7 +86,7 @@ async def get_deps() -> Deps:
     return _deps
 
 
-# Imported on first use these froze the agent loop for 0.1-0.6 s each during the greeting (phone call logs).
+# Imported on first use, these froze the agent loop for 0.1-0.6 s each while the greeting played.
 # Loading them in the warm process keeps that work off the call.
 _PRELOAD = (
     "openai.resources.embeddings",
@@ -182,9 +182,9 @@ class SupportAgent(Agent):
 
 
 async def warm_up(deps: Deps, turn_detector: Any) -> None:
-    """Runs while the greeting plays. Live call: the first end-of-turn prediction hit its 3 s timeout and the
-    first model call waited on a cold connection, so the first answer came ~8 s after the customer stopped.
-    One throwaway prediction and one classifier call make the first real turn as fast as the rest."""
+    """Runs while the greeting plays. Cold, the first end-of-turn prediction hit its 3 s timeout and the first
+    model call waited on a new connection, so the first answer came ~8 s after the customer stopped. One
+    throwaway prediction and one classifier call make the first real turn as fast as the rest."""
     from livekit.agents import llm as lk_llm
 
     from core.orchestrator.guards import classify_intent
@@ -223,8 +223,8 @@ def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
                 "enabled": True,
                 "mode": "vad",  # self-contained barge-in detection (no extra hosted service)
                 "min_duration": 0.5,  # ignore coughs / short noises
-                # ...and require 2+ transcribed words: in the live test the agent's own voice (laptop
-                # speakers → mic) and background noise cut replies off. Real barge-ins say something.
+                # ...and require 2+ transcribed words: otherwise the agent's own voice (laptop speakers into
+                # the mic) and background noise cut replies off. Real barge-ins say something.
                 "min_words": 2,
                 "resume_false_interruption": True,  # resume if the "interruption" was just noise
                 "false_interruption_timeout": 1.0,

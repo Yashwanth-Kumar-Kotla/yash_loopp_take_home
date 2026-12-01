@@ -1,3 +1,5 @@
+"""Helpers the routes share: dependencies, settings, rate limits and session checks."""
+
 from fastapi import HTTPException, Request
 
 from core.config.settings import Settings

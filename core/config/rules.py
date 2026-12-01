@@ -1,3 +1,6 @@
+"""Per-plan refund rules (cap, window, frequency) loaded from data/policy_rules.yaml. The policy gate
+enforces these in code; the policy documents explain them to the customer."""
+
 from pathlib import Path
 from typing import Literal
 

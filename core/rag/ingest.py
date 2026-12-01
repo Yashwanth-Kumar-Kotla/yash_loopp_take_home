@@ -1,6 +1,6 @@
 """Ingest policy markdown → chunks → pgvector.  Usage: python -m core.rag.ingest
 
-Idempotent via a content fingerprint (fix #6): sha256(file text + CHUNKER_VERSION + embed model).
+Idempotent via a content fingerprint: sha256(file text + CHUNKER_VERSION + embed model).
 Unchanged → skipped, no embedding calls. Edited text, new chunking logic or a new embedding model →
 that document's chunks are replaced. The "version" frontmatter is informational only.
 """

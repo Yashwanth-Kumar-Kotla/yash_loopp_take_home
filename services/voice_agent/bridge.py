@@ -22,7 +22,7 @@ from core.orchestrator.speech import dictation_unfinished, speakable, written_em
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # A filler only while real work runs: a tool, or the scope check as a model call (it sends a status event).
 # Fast turns (fixed copy, local classifier, plain answers) never get one: a filler is ~0.6 s of audio the
-# answer queues behind (live call: "You're on the Pro plan" was on screen while "One moment." was spoken).
+# answer queues behind (the answer was already on screen while "One moment." was still being spoken).
 # Measured from turn start.
 FILLER_AFTER_S = 0.8
 # Turns answered at once with fixed copy (goodbye, thanks, decline, "who are you", handoff): a filler before
@@ -41,8 +41,8 @@ async def events_to_speech(
     filler_after_s: float = FILLER_AFTER_S,
     on_first_speech: Callable[[float, bool], Awaitable[None]] | None = None,
 ) -> AsyncIterator[str]:
-    # Screen updates go out in order from their own task: speech never waits on the data channel (live call:
-    # a fixed answer waited up to 1.3 s after it was ready while events were delivered to the phone).
+    # Screen updates go out in order from their own task, so speech never waits on the data channel (a fixed
+    # answer once waited up to 1.3 s after it was ready while events were delivered to the phone).
     outbox: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
 
     async def publisher() -> None:

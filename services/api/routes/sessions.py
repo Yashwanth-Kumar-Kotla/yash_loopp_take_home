@@ -1,3 +1,5 @@
+"""Create a conversation, and list its messages (chat and voice share one history)."""
+
 from typing import Any
 
 from fastapi import APIRouter, Depends

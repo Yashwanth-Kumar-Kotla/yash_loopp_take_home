@@ -1,3 +1,5 @@
+"""The demo customers shown in the header menu, with their PINs (demo data only)."""
+
 from typing import Any
 
 from fastapi import APIRouter, Depends

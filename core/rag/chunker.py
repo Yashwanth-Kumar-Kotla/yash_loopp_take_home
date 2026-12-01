@@ -43,7 +43,7 @@ class SourceDoc(BaseModel):
 class Chunk(BaseModel):
     doc_slug: str
     ordinal: int
-    anchor: str  # stable, derived from the heading path (fix #5), e.g. "enterprise-plan/seats~1"
+    anchor: str  # stable, derived from the heading path, e.g. "enterprise-plan/seats~1"
     heading_path: str
     content: str
     embed_text: str

@@ -1,3 +1,5 @@
+"""Settings from the environment (.env locally, service variables in production)."""
+
 from functools import lru_cache
 from typing import Annotated
 

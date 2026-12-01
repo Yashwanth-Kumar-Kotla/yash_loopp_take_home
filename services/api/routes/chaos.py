@@ -1,3 +1,6 @@
+"""Demo-only failure injection (fail the next tool, a model timeout, a 429) and a demo data reset.
+Both are off unless DEMO_CHAOS is set."""
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from core.chaos import ChaosFlags

@@ -102,7 +102,7 @@ ERROR_COPY = {
 # check alone can take 0.6-1.5 s). Rotated so it doesn't sound canned.
 FILLER_GENERIC = ("One moment.", "Let me check that.", "Sure, one second.")
 
-FILLER = {  # voice only: spoken while a slow tool runs (Task 15)
+FILLER = {  # voice only: spoken while a slow tool runs
     "verify_customer": "Let me pull up your account.",
     "search_policies": "One moment while I check our policy.",
     "issue_refund": "Processing that now.",
