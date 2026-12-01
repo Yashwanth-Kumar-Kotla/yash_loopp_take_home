@@ -100,13 +100,11 @@ ERROR_COPY = {
 
 # voice only: spoken when nothing has been said ~0.75 s into a turn and no tool has started yet (the scope
 # check alone can take 0.6-1.5 s). Rotated so it doesn't sound canned.
-FILLER_GENERIC = ("One moment.", "Let me check that.", "Sure, one second.")
-
-FILLER = {  # voice only: spoken while a slow tool runs
-    "verify_customer": "Let me pull up your account.",
-    "search_policies": "One moment while I check our policy.",
-    "issue_refund": "Processing that now.",
-}
+# Voice only, spoken while real work runs. Short on purpose: in the live calls the answer was usually ready
+# 0.2-0.9 s after the filler started, and a long one ("One moment while I check our policy.", ~1.5 s of audio)
+# made the answer queue behind it while it was already on screen. "Sure." also reads naturally as the start of
+# the answer when the answer comes right after it.
+FILLER_GENERIC = ("Sure.", "Okay.")
 
 # ---------- system prompt ----------
 

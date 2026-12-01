@@ -3,8 +3,8 @@
 - yields only the reply text, which LiveKit speaks sentence by sentence
 - publishes EVERY event (except spans, which go to the DB/trace stream) to the browser over the data
   channel, wrapped as {"turn_id", "event"}, so the voice UI reuses the exact chat reducer
-- speaks a short filler once if no words have come for a while: tool-aware once a tool is running, and a
-  generic one ("One moment.") if the turn is slow before any tool starts. The gap is otherwise silent.
+- speaks a short acknowledgment ("Sure.") once while a tool or a model check runs and no words have come
+  yet, so the caller isn't left in silence. Fast turns never get one.
 """
 
 import asyncio
@@ -23,7 +23,8 @@ from core.orchestrator.speech import dictation_unfinished, speakable, written_em
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
 # A filler only while real work runs: a tool, or the scope check as a model call (it sends a status event).
 # Fast turns (fixed copy, local classifier, plain answers) never get one: a filler is ~0.6 s of audio the
-# answer queues behind (the answer was already on screen while "One moment." was still being spoken).
+# answer queues behind (the answer was already on screen while "One moment." was still being spoken), so
+# the filler is a short acknowledgment the answer can follow straight after.
 # Measured from turn start.
 FILLER_AFTER_S = 0.8
 # Turns answered at once with fixed copy (goodbye, thanks, decline, "who are you", handoff): a filler before
@@ -31,6 +32,8 @@ FILLER_AFTER_S = 0.8
 _NO_FILLER = {"decline", "chitchat", "assistant_identity", "audio_issue", "human_request", "closing"}
 _DONE = object()
 _generic = itertools.cycle(prompts.FILLER_GENERIC)
+# After "Sure." the answer shouldn't open with its own "Sure," or "Okay," as well.
+_OPENER = re.compile(r"^\s*(?:sure|okay|ok|alright|got it)\b[,.!]?\s*", re.IGNORECASE)
 
 
 async def events_to_speech(
@@ -67,9 +70,9 @@ async def events_to_speech(
     task = asyncio.create_task(pump())
     loop = asyncio.get_running_loop()
     started = loop.time()
-    spoke = filler_done = working = False
-    last_tool: str | None = None
+    spoke = filler_done = working = filler_spoken = False
     held = ""  # the tail of the reply that isn't a whole word yet
+    answer_started = False
     metrics: list[asyncio.Task[None]] = []
 
     def first_speech(*, filler: bool) -> None:
@@ -84,10 +87,9 @@ async def events_to_speech(
             try:
                 item = await (asyncio.wait_for(queue.get(), remaining) if waiting else queue.get())
             except TimeoutError:
-                filler_done = True
-                filler = prompts.FILLER.get(last_tool or "") if last_tool else None
+                filler_done = filler_spoken = True
                 first_speech(filler=True)
-                yield (filler or next(_generic)) + " "
+                yield next(_generic) + " "
                 continue
             if item is _DONE:
                 break
@@ -100,7 +102,7 @@ async def events_to_speech(
             if ev.type == "guard" and ev.layer == "G1" and ev.decision in _NO_FILLER:
                 filler_done = True  # answered at once with fixed copy
             elif ev.type == "tool_start":
-                last_tool, working = ev.name, True
+                working = True
             elif ev.type == "status":
                 working = True
             elif ev.type == "token":
@@ -111,8 +113,12 @@ async def events_to_speech(
                 cut = max(held.rfind(" "), held.rfind("\n")) + 1
                 if cut:
                     piece, held = held[:cut], held[cut:]
+                    if filler_spoken and not answer_started:
+                        piece = _OPENER.sub("", piece)
+                    answer_started = True
                     first_speech(filler=False)
-                    yield speakable(piece)
+                    if piece:
+                        yield speakable(piece)
             elif ev.type == "error":
                 spoke = True
                 if held:

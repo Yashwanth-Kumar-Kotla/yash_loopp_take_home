@@ -88,7 +88,7 @@ async def test_filler_after_threshold_when_tool_running() -> None:
             filler_after_s=0.05,
         )
     )
-    assert out[0] == prompts.FILLER["verify_customer"] + " "
+    assert out[0].strip() in prompts.FILLER_GENERIC
     assert "".join(out[1:]) == "Hi Priya."
 
 
@@ -123,7 +123,7 @@ async def test_filler_spoken_once_per_turn() -> None:
             filler_after_s=0.05,
         )
     )
-    assert sum(1 for t in out if t.strip() in prompts.FILLER.values()) == 1
+    assert sum(1 for t in out if t.strip() in prompts.FILLER_GENERIC) == 1
 
 
 async def test_interrupt_during_refund_commits_once(pool: asyncpg.Pool) -> None:
@@ -230,7 +230,7 @@ async def test_filler_counts_from_turn_start_when_a_tool_starts_late() -> None:
             filler_after_s=0.1,
         )
     )
-    assert out[0] == prompts.FILLER["verify_customer"] + " "  # spoken as soon as the (late) tool starts
+    assert out[0].strip() in prompts.FILLER_GENERIC  # spoken as soon as the (late) tool starts
 
 
 async def test_no_filler_for_fast_tool_turns() -> None:
@@ -434,3 +434,40 @@ def test_the_agents_own_words_heard_back_are_not_a_turn(agent: str, heard: str, 
 
     said = [("user", "hi"), ("assistant", agent), ("user", heard)]
     assert (customer_turn(said) is None) is echo
+
+
+async def test_answer_drops_its_own_opener_after_a_filler() -> None:
+    """'Sure.' then 'Sure, you're on Pro.' is a stutter: the answer's opener is dropped, in speech only."""
+    pub = Recorder()
+    out = await collect(
+        events_to_speech(
+            scripted(
+                ToolStartEvent(name="get_account_overview", label="A"),
+                0.12,
+                TokenEvent(text="Sure, "),
+                TokenEvent(text="you're on Pro."),
+                END,
+            ),
+            pub,
+            turn_id="t",
+            user_text="x",
+            filler_after_s=0.05,
+        )
+    )
+    assert out[0].strip() in prompts.FILLER_GENERIC
+    assert "".join(out[1:]) == "you're on Pro."
+    shown = "".join(e["event"]["text"] for e in pub.sent if e["event"]["type"] == "token")
+    assert shown == "Sure, you're on Pro."  # the screen keeps the written answer
+
+
+async def test_opener_kept_without_a_filler() -> None:
+    out = await collect(
+        events_to_speech(
+            scripted(TokenEvent(text="Okay, "), TokenEvent(text="done."), END),
+            Recorder(),
+            turn_id="t",
+            user_text="x",
+            filler_after_s=5,
+        )
+    )
+    assert "".join(out) == "Okay, done."
