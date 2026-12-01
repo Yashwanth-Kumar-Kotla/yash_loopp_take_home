@@ -15,6 +15,16 @@ async def chaos_enabled(request: Request) -> dict[str, bool]:
     return {"enabled": d.settings(request).demo_chaos}
 
 
+@router.get("/chaos/{session_id}")
+async def get_chaos(session_id: str, request: Request, deps: Deps = Depends(d.deps)) -> ChaosFlags:
+    """What is still armed for this session. Each flag clears once it fires, so the UI can show whether a
+    fault is still waiting or has already happened."""
+    if not d.settings(request).demo_chaos:
+        raise HTTPException(404)
+    await d.require_session(deps, session_id)
+    return (await deps.store.load(session_id)).chaos
+
+
 @router.post("/chaos/{session_id}")
 async def set_chaos(
     session_id: str, flags: ChaosFlags, request: Request, deps: Deps = Depends(d.deps)

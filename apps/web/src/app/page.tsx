@@ -1,14 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Banners } from "@/components/Banners";
 import { Composer } from "@/components/Composer";
 import { ChaosMenu, ModeToggle, PersonaPicker, SessionMeter } from "@/components/Header";
 import { MessageBubble } from "@/components/MessageBubble";
 import { ObservabilityDrawer } from "@/components/ObservabilityDrawer";
+import { groupByTurn } from "@/lib/traces";
 import { useTraces } from "@/lib/useTraces";
 import {
   ApiError,
+  chaosArmed,
   chaosEnabled,
   createSession,
   getMessages,
@@ -54,6 +56,30 @@ export default function Console() {
   // the feed stays connected while the drawer is closed, so the header badge always shows the last turn's time
   const traces = useTraces(sessionId, true);
   const lastTurnMs = traces.spans.findLast((s) => s.kind === "turn")?.duration_ms;
+  // One cost per turn everywhere: the traced total, which also counts the checks that finish after the answer
+  // (the background scope check, the voice grounding check, speech). turn_end only knows the answer path, so
+  // the bubble used to show less than the drawer for the same turn.
+  const turnCosts = useMemo(
+    () => new Map(groupByTurn(traces.spans).map((t) => [t.turnId, t.costUsd])),
+    [traces.spans],
+  );
+  const sessionCost = useMemo(() => {
+    let traced = 0;
+    for (const c of turnCosts.values()) traced += c;
+    return Math.max(traced, state.usage.costUsd);
+  }, [turnCosts, state.usage.costUsd]);
+
+  // "Chaos armed" follows the server: a fault clears itself once it fires, and a new chat starts with none.
+  // Re-checked whenever the conversation changes or a turn finishes.
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!chaos || !sessionId) return setArmed(false);
+    let live = true;
+    void chaosArmed(sessionId).then((a) => live && setArmed(a));
+    return () => {
+      live = false;
+    };
+  }, [chaos, sessionId, state.usage.turns]);
 
   const newSession = useCallback(async () => {
     const { session_id } = await createSession();
@@ -156,11 +182,15 @@ export default function Console() {
           <ModeToggle mode={state.mode} onChange={(mode) => void switchMode(mode)} voiceReady={!!sessionId && !state.busy} />
         </div>
         <div className="order-3 flex w-full items-center gap-1.5 md:order-2 md:ml-auto md:w-auto md:gap-2.5">
-          <SessionMeter {...state.usage} />
+          <SessionMeter {...state.usage} costUsd={sessionCost} />
           <PersonaPicker personas={personas} onUse={(p) => setDraft(`Hi, I'm ${p.email}, PIN ${p.pin}. `)} />
           {chaos && sessionId && (
             <ChaosMenu
-              onArm={async (k) => void (await setChaos(sessionId, { [k]: true }))}
+              armed={armed}
+              onArm={async (k) => {
+                await setChaos(sessionId, { [k]: true });
+                setArmed(true);
+              }}
               onReset={async () => {
                 await resetDemo();
                 await newSession();
@@ -228,7 +258,7 @@ export default function Console() {
           ) : (
             <div className="flex flex-col gap-6">
               {state.messages.map((m) => (
-                <MessageBubble key={m.id} m={m} onRetry={m.role === "assistant" && lastUser ? () => void send(lastUser.text) : undefined} />
+                <MessageBubble key={m.id} m={m} tracedCostUsd={turnCosts.get(m.turnId)} onRetry={m.role === "assistant" && lastUser ? () => void send(lastUser.text) : undefined} />
               ))}
             </div>
           )}

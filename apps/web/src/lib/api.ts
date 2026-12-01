@@ -39,8 +39,14 @@ export type Persona = { email: string; name: string; tier: string; contract_stat
 export const createSession = () => json<{ session_id: string }>("/sessions", { method: "POST" });
 export const getPersonas = () => json<Persona[]>("/personas");
 export const chaosEnabled = () => json<{ enabled: boolean }>("/chaos").then((r) => r.enabled).catch(() => false);
-export const setChaos = (sessionId: string, flags: Partial<Record<"fail_next_tool" | "llm_timeout_next" | "rate_limit_next", boolean>>) =>
+type ChaosFlags = Record<"fail_next_tool" | "llm_timeout_next" | "rate_limit_next", boolean>;
+export const setChaos = (sessionId: string, flags: Partial<ChaosFlags>) =>
   json(`/chaos/${sessionId}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(flags) });
+// true while any fault is still waiting to fire for this session (each one clears itself once it fires)
+export const chaosArmed = (sessionId: string) =>
+  json<ChaosFlags>(`/chaos/${sessionId}`)
+    .then((f) => Object.values(f).some(Boolean))
+    .catch(() => false);
 
 export type StoredMessage = { role: "user" | "assistant"; mode: "text" | "voice"; content: string; interrupted: boolean };
 export const getMessages = (sessionId: string) => json<StoredMessage[]>(`/sessions/${sessionId}/messages`);

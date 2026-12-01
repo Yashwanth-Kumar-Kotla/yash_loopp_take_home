@@ -134,7 +134,8 @@ export function groupByTurn(spans: Span[]): TurnTrace[] {
         messages: s.attrs.prompt as PromptMessage[],
       }));
 
-    const search = group.find((s) => s.kind === "tool" && s.name === "search_policies" && s.attrs.retrieval);
+    // The last search: when a turn searches twice, the answer's citations come from the second one.
+    const search = group.findLast((s) => s.kind === "tool" && s.name === "search_policies" && s.attrs.retrieval);
     turns.push({
       turnId,
       startedAt: start,

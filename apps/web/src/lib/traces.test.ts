@@ -13,6 +13,17 @@ function span(trace: string, kind: Span["kind"], name: string, startMs: number, 
 }
 
 describe("groupByTurn", () => {
+  it("shows the last search when a turn searched twice (its citations come from the second one)", () => {
+    const first = { confidence: 0.35, band: "escalate", chunks: [{ id: "billing-cycle", cite: "c2", cosine: 0.3 }] };
+    const second = { confidence: 0.44, band: "verify", chunks: [{ id: "payment-methods", cite: "c2", cosine: 0.4 }] };
+    const [t] = groupByTurn([
+      span("t", "turn", "turn", 0, 2000),
+      span("t", "tool", "search_policies", 100, 300, { retrieval: first }),
+      span("t", "tool", "search_policies", 900, 300, { retrieval: second }),
+    ]);
+    expect(t.retrieval?.chunks[0].id).toBe("payment-methods");
+  });
+
   it("groups spans by trace_id, orders turns by start, computes offsets and total", () => {
     const spans = [
       span("t2", "turn", "turn", 5000, 900),

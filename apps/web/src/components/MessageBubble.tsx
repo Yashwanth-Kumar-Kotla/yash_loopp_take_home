@@ -28,7 +28,15 @@ const GUARD_TONE: Record<string, string> = {
   G5: "border-amber/40 text-amber",
 };
 
-export function MessageBubble({ m, onRetry }: { m: UiMessage; onRetry?: () => void }) {
+export function MessageBubble({
+  m,
+  tracedCostUsd,
+  onRetry,
+}: {
+  m: UiMessage;
+  tracedCostUsd?: number; // the turn's full traced cost, the same number the drawer shows
+  onRetry?: () => void;
+}) {
   if (m.role === "user") {
     return (
       <div className="rise flex justify-end">
@@ -112,7 +120,7 @@ export function MessageBubble({ m, onRetry }: { m: UiMessage; onRetry?: () => vo
                     first word {m.meta.ttftMs != null ? secs(m.meta.ttftMs) : "–"}
                   </span>
                 )}
-                {` · $${m.meta.costUsd.toFixed(5)}`}
+                {` · $${Math.max(tracedCostUsd ?? 0, m.meta.costUsd).toFixed(5)}`}
               </span>
             )}
           </div>

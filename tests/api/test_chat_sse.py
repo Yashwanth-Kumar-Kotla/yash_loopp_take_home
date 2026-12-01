@@ -242,6 +242,19 @@ async def test_chaos_sets_flags_when_enabled(pool: asyncpg.Pool) -> None:
     assert ctx.chaos.fail_next_tool is True
 
 
+async def test_chaos_state_reports_what_is_still_armed(pool: asyncpg.Pool) -> None:
+    """Review: "Chaos armed" stayed on after the fault fired. The UI now reads the server's flags."""
+    app, sid = await new_app(pool, demo_chaos=True)
+    async with client(app) as c:
+        assert (await c.get(f"/chaos/{sid}")).json()["fail_next_tool"] is False
+        await c.post(f"/chaos/{sid}", json={"fail_next_tool": True})
+        assert (await c.get(f"/chaos/{sid}")).json()["fail_next_tool"] is True
+        ctx = await app.state.deps.store.load(sid)
+        ctx.chaos.consume("fail_next_tool")
+        await app.state.deps.store.save_chaos(sid, ctx.chaos)
+        assert (await c.get(f"/chaos/{sid}")).json()["fail_next_tool"] is False
+
+
 async def test_messages_endpoint_lists_conversation(pool: asyncpg.Pool) -> None:
     app, sid = await new_app(pool, FakeLLM(["Hi! How can I help?"]))
     async with client(app) as c:

@@ -66,14 +66,15 @@ const CHAOS: { key: "fail_next_tool" | "llm_timeout_next" | "rate_limit_next"; l
 ];
 
 export function ChaosMenu({
+  armed,
   onArm,
   onReset,
 }: {
+  armed: boolean; // a fault is still waiting to fire (read from the server)
   onArm: (key: (typeof CHAOS)[number]["key"]) => Promise<void>;
   onReset: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
-  const [armed, setArmed] = useState<string | null>(null);
   const ref = useClickOutside(open, () => setOpen(false));
   return (
     <div ref={ref} className="relative">
@@ -93,7 +94,6 @@ export function ChaosMenu({
               key={c.key}
               onClick={async () => {
                 await onArm(c.key);
-                setArmed(c.label);
                 setOpen(false);
               }}
               className="w-full rounded-md px-2.5 py-2 text-left hover:bg-paper"
@@ -106,7 +106,6 @@ export function ChaosMenu({
           <button
             onClick={async () => {
               await onReset();
-              setArmed(null);
               setOpen(false);
             }}
             className="w-full rounded-md px-2.5 py-2 text-left hover:bg-paper"
