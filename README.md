@@ -79,7 +79,7 @@ I used LiveKit Agents because the brief asks for UDP media, real barge-in and tu
 | Layer | LiveKit provides | Built or tuned here |
 |---|---|---|
 | Transport | WebRTC, SFU, TURN, reconnects | One room per session, short-lived scoped tokens, agent dispatch |
-| VAD and end of turn | Silero plugin, multilingual turn-detector model | Endpointing 0.3 to 1.5 s, interruption needs 0.5 s **and** 2 words (stops speaker echo from cutting the agent off) |
+| VAD and end of turn | Silero plugin, multilingual turn-detector model | Endpointing 0.3 to 1.5 s, interruption needs 0.35 s **and** 1 word; browser echo cancellation and an echo guard stop speaker echo from cutting the agent off |
 | STT and TTS | Deepgram and Cartesia plugins | Model choice, keyterms for emails and product words, sentence streaming |
 | Barge-in | Interruption events, false-interruption resume | History keeps only the words the customer actually heard; a confirmed refund still commits exactly once |
 | **Reasoning** | An `llm_node` hook | **The whole orchestrator: tools, policy gate, guardrails, RAG, memory, tracing** |

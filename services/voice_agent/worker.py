@@ -229,10 +229,11 @@ def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
             interruption={
                 "enabled": True,
                 "mode": "vad",  # self-contained barge-in detection (no extra hosted service)
-                "min_duration": 0.5,  # ignore coughs / short noises
-                # ...and require 2+ transcribed words: otherwise the agent's own voice (laptop speakers into
-                # the mic) and background noise cut replies off. Real barge-ins say something.
-                "min_words": 2,
+                # 0.35 s and one transcribed word: at 0.5 s and 2 words the agent kept talking for 2-3 words
+                # after the caller started. Speaker echo is handled by the browser's echo cancellation and
+                # the echo guard (bridge.customer_turn); a noise that stops it resumes the reply (below).
+                "min_duration": 0.35,
+                "min_words": 1,
                 "resume_false_interruption": True,  # resume if the "interruption" was just noise
                 "false_interruption_timeout": 1.0,
             },

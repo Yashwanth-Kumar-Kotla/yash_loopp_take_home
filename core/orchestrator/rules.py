@@ -63,6 +63,10 @@ def small_talk(text: str) -> Literal["bye", "thanks", "hello"] | None:
     words = _words(text)
     if not words or len(words) > 8:
         return None
+    # A short message that ends in "bye" is a goodbye, whatever comes before it ("I said goodbye", "okay
+    # then, bye"). Live call: "I said goodbye." wasn't caught, so the call stayed open. Not a question.
+    if len(words) <= 6 and words[-1] in _BYE and "?" not in text:
+        return "bye"
     w = set(words)
     if w <= _CLOSING_WORDS:
         if w & _BYE or {"that's", "all"} <= w or {"good", "day"} <= w:

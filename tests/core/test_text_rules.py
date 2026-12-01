@@ -50,6 +50,9 @@ def test_plain_yes_no(text: str, expected: str | None) -> None:
         ("hello there", "hello"),
         ("Hey, good morning!", "hello"),
         ("hi, how do I reset my password?", None),  # a real question: normal turn
+        ("I said goodbye.", "bye"),  # live call: stayed open after this
+        ("Okay then, bye.", "bye"),
+        ("Why did you say bye?", None),  # a question, not a goodbye
         ("How are you able to help me with refunds?", None),
     ],
 )
