@@ -36,6 +36,7 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 from core.config.settings import get_settings
 from core.memory.store import SessionBusy
 from core.orchestrator.background import drain_background
+from core.orchestrator.rules import small_talk
 from core.orchestrator.run import Deps, TurnContext, run_turn
 from core.pricing import Usage, cost_usd
 from core.tracing.tracer import Tracer, db_sink
@@ -94,6 +95,7 @@ _PRELOAD = (
     "openai.lib._parsing._embeddings",
     "anyio._core._sockets",
     "filelock",
+    "filelock._soft._exclusive",
     "aiohttp.cookiejar",
     "urllib3.util.retry",
 )
@@ -120,6 +122,9 @@ class SupportAgent(Agent):
         super().__init__(instructions="Nimbus support agent (replies come from the orchestrator).")
         self.deps, self.session_id, self.publish = deps, session_id, publish
         self.current_turn_id: str | None = None
+        # The customer said goodbye ("thanks, bye", "that's all"): hang up once the reply has been spoken,
+        # instead of staying on the line and nudging "Are you still there?" 15 s later.
+        self.said_goodbye = False
         self.on_turn_start = on_turn_start
         # (turn id, ms until the first words went to speech, filler?), kept until text-to-speech reports
         # its first byte
@@ -139,6 +144,7 @@ class SupportAgent(Agent):
         text = customer_turn(said)
         if not text:
             return
+        self.said_goodbye = small_talk(text) == "bye"
         turn_id = str(uuid.uuid4())
         self.current_turn_id = turn_id
         # how long end-of-turn detection took: the first-audio time counts from when the customer stopped
@@ -315,9 +321,24 @@ async def entrypoint(ctx: JobContext) -> None:
 
     away: dict[str, asyncio.Task[Any] | None] = {"timer": None}
 
+    async def hang_up() -> None:
+        ended = {"type": "voice_ended", "reason": "Call ended. Thanks for calling."}
+        await publish({"turn_id": None, "event": ended})
+        ctx.shutdown(reason="customer said goodbye")
+
+    @session.on("agent_state_changed")
+    def _on_agent_state(ev: Any) -> None:
+        # The goodbye reply has finished playing: end the call, so the agent doesn't keep talking.
+        if agent.said_goodbye and ev.old_state == "speaking" and ev.new_state != "speaking":
+            agent.said_goodbye = False
+            spawn(hang_up())
+
     @session.on("user_state_changed")
     def _on_user_state(ev: Any) -> None:
         if ev.new_state == "away":
+            # The nudge isn't part of the last turn: if it's cut off, it must not overwrite that turn's reply
+            # (a cut-off "Are you still there?" once replaced the agent's goodbye in the transcript).
+            agent.current_turn_id = None
             session.say(NUDGE)  # schedules itself and returns a handle, not a coroutine
 
             async def hang_up_later() -> None:
