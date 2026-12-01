@@ -31,7 +31,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
-      - name: Install (with the voice extra: the voice tests import LiveKit)
+      - name: "Install (with the voice extra: the voice tests import LiveKit)"
         run: uv sync --frozen --extra voice
       - name: Lint
         run: |
