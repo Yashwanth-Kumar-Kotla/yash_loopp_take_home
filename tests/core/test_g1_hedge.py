@@ -49,3 +49,5 @@ async def test_both_slow_still_fails_open_at_the_deadline() -> None:
         llm, "m", "hi", None, False, hedge_after_s=0.05, timeout_s=0.2
     )
     assert timed_out and result.intent == "in_scope" and usage is None
+    # fail open, but never unguarded: the answer must come from a policy search (G2 thresholds still apply)
+    assert result.needs_kb is True

@@ -1441,3 +1441,22 @@ async def test_voice_middle_band_answer_is_grounding_checked_after_it_is_spoken(
     await drain_background()
     after = [sp for sp in spans if sp.name == "G3 after speaking"]
     assert len(after) == 1 and after[0].attrs["supported"] is grounded
+
+
+async def test_scope_check_timeout_still_cannot_answer_off_topic_from_memory(pool: asyncpg.Pool) -> None:
+    """Production smoke: G1 timed out on "Explain RAG to me", failed open to in-scope with no search, and the
+    model explained RAG. A timeout now requires a policy search, so the similarity threshold escalates it."""
+
+    class SlowG1(FakeLLM):
+        async def complete_json(self, messages: Any, schema: Any, **kw: Any) -> Any:
+            if schema.__name__ == "IntentResult":
+                await asyncio.sleep(5)  # past the scope check's deadline
+            return await super().complete_json(messages, schema, **kw)
+
+    llm = SlowG1(["RAG stands for retrieval-augmented generation..."])
+    deps = make_deps(pool, llm, band="escalate")
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "Explain RAG to me")
+    assert "retrieval-augmented" not in text_of(ev)
+    assert [g.detail for g in of(ev, "guard") if g.layer == "G1"] == ["classifier timeout"]
+    assert any(g.layer == "G2" and g.decision == "escalate" for g in of(ev, "guard"))

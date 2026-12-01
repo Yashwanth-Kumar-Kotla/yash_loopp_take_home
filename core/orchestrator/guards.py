@@ -63,9 +63,10 @@ async def classify_intent(
     hedge_after_s: float = G1_HEDGE_AFTER_S,
     timeout_s: float = G1_TIMEOUT_S,
 ) -> tuple[IntentResult, Usage | None, bool]:
-    """Returns (IntentResult, usage, timed_out). On timeout or error we fail OPEN to in_scope: the
-    downstream guards (G2 bands, G3 grounding, G5 gate) still protect the answer, and a slow classifier
-    must not block a real customer."""
+    """Returns (IntentResult, usage, timed_out). On timeout or error it fails open to in_scope, so a slow
+    classifier never blocks a real customer, but never unguarded: needs_kb=True makes the answer come from a
+    policy search, so the similarity threshold (G2) still escalates an off-topic question. (Failing open with
+    no search once let "Explain RAG to me" be answered from the model's own knowledge.)"""
     context = f"Assistant's last message: {last_assistant!r}\n" if last_assistant else ""
     if awaiting_confirmation:
         context += "The assistant is waiting for the customer to confirm a proposed action.\n"
@@ -106,7 +107,7 @@ async def classify_intent(
     finally:
         for t in tasks:
             t.cancel()
-    return IntentResult(intent="in_scope", needs_account=False, needs_kb=False), None, True
+    return IntentResult(intent="in_scope", needs_account=False, needs_kb=True), None, True
 
 
 async def check_grounding(
