@@ -223,6 +223,8 @@ The end-to-end numbers mix two things: how long the agent listens before decidin
 
 The projected rows replay the same turns with any listening wait over 1.5 s cut to 1.5 s; they are not yet measured on new calls. The answer p95 stays near 3.8 s because of the multi-step refund turns and three turns with 1.1–1.7 s between the end-of-turn decision and the turn starting (session load and lock, not yet broken out as its own span).
 
+To keep the call conversational during heavy tool turns, the agent uses fillers. When verification, an account lookup, a policy search or a refund is running, a short filler ("Let me pull up your account.") plays first, and the answer follows once the tools finish. So the caller hears something at about 1.5 s typically and 2.5 s at the slow end, even when the full answer takes longer. Quick answers skip the filler and go straight to the answer.
+
 Turns the system answers itself are much faster: greetings, thanks, goodbyes, "what's your name?" and a human handoff take ~20–75 ms on the server (~0.7 s after the customer stops, most of it end-of-turn detection). In chat, first token p50 is **0.67–0.98 s** (was 1.42 s). The answer path is still two model calls on many voice turns (G1, then the answer), so the floor with OpenAI is about 1.1–1.3 s; under 1 s needs a faster provider (Groq, Cerebras) or speech-to-speech, both noted under trade-offs.
 
 ---
