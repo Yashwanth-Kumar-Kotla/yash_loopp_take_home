@@ -9,3 +9,6 @@ node_modules/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
+
+# local tooling, not part of the project
+.claude/
