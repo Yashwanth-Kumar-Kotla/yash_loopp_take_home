@@ -57,13 +57,14 @@ VERIFY_FOR_ACCOUNT_VOICE = (
     "I can check that once I've verified you. Please say your account email and four-digit PIN together."
 )
 
-MISSING_CREDENTIALS_TEXT = (
-    "To verify you I need your {what} as well. Please send your account email and 4-digit support PIN "
-    "together in one message."
-)
-MISSING_CREDENTIALS_VOICE = (
-    "I didn't get your {what}. Please say your account email and four-digit PIN together."
-)
+MISSING_CREDENTIALS_TEXT = "To verify you I still need your {what}. Please send it."
+MISSING_CREDENTIALS_VOICE = "I didn't get your {what}. Could you say it again?"
+# The customer gave one credential in this conversation (email or PIN): ask only for the other one. They can
+# come in separate messages; verification uses everything the customer said.
+ASK_FOR_PIN_TEXT = "Thanks. Now please send your 4-digit support PIN."
+ASK_FOR_PIN_VOICE = "Thanks. And your four-digit PIN?"
+ASK_FOR_EMAIL_TEXT = "Thanks. Now please send the email on your account."
+ASK_FOR_EMAIL_VOICE = "Thanks. And the email on your account?"
 
 VERIFY_FAILED_TEXT = (
     "That email and PIN didn't match our records ({left} attempt(s) left). Please check them and send your "

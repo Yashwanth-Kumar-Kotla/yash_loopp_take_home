@@ -58,7 +58,12 @@ def confirmation(proposal: PendingAction, *, voice: bool, asked_cents: int | Non
 
 
 def cannot_answer_yet(
-    *, voice: bool, missing: list[str], attempts_left: int | None, failed_email: str | None
+    *,
+    voice: bool,
+    missing: list[str],
+    attempts_left: int | None,
+    failed_email: str | None,
+    given: frozenset[str] = frozenset(),
 ) -> str:
     """Exactly why an account question can't be answered: a missing credential, a failed match (naming the
     email that was heard, so a misheard one can be corrected), or not verified yet."""
@@ -68,4 +73,8 @@ def cannot_answer_yet(
     if attempts_left is not None:
         tpl = prompts.VERIFY_FAILED_VOICE if voice else prompts.VERIFY_FAILED_TEXT
         return tpl.format(left=attempts_left, email=failed_email or "that email")
+    if given == {"email"}:
+        return prompts.ASK_FOR_PIN_VOICE if voice else prompts.ASK_FOR_PIN_TEXT
+    if given == {"PIN"}:
+        return prompts.ASK_FOR_EMAIL_VOICE if voice else prompts.ASK_FOR_EMAIL_TEXT
     return prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT

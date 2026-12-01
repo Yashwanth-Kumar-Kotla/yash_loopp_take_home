@@ -55,6 +55,7 @@ from core.orchestrator.speculation import Prefetch
 from core.orchestrator.trace_attrs import prompt_snapshot, summarize_tool, usage_attrs
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
+from core.tools.gate import latest_pin
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
@@ -898,11 +899,18 @@ class _Turn:
             yield ev
 
     def _verify_copy(self) -> str:
+        said = "\n".join(m.content for m in self.history if m.role == "user")
+        given = frozenset(
+            name
+            for name, present in (("email", rules.EMAIL.search(said)), ("PIN", latest_pin(said)))
+            if present
+        )
         return replies.cannot_answer_yet(
             voice=self.mode == "voice",
             missing=self.missing_creds,
             attempts_left=self.verify_failed_left,
             failed_email=self.failed_email,
+            given=given,
         )
 
     def _escalation_summary(self) -> str:

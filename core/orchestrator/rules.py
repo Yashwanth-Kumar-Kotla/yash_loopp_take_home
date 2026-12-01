@@ -96,6 +96,9 @@ ACCOUNT_HINT = re.compile(
     r"charges?|payment)\b|\bdid\s+you\b|\bam\s+i\s+on\b|\bwhat\s+plan\b|\bORD-\d+\b",
     re.I,
 )
+# "What happens if my payment fails?", "what if my card expires?": a question about the rules, even with "my"
+# in it. Not when it names an order or an email, which points at a real account.
+HYPOTHETICAL = re.compile(r"\bwhat\s+(?:happens|if)\b|\bwhat\s+would\b|^\s*if\s+(?:my|our|i)\b", re.I)
 POLICY_HINT = re.compile(
     r"\b(?:how\s+(?:do|can|much|long)|can\s+i|policy|limit|cap|window|price|pricing|cost|cancel|refund\s+policy|"
     r"reset|password|2fa|sso|saml|okta|sync|export|api|error|plan\s+include)\b",

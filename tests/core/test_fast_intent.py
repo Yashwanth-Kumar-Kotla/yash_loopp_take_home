@@ -152,3 +152,18 @@ def test_attempts_to_override_the_rules_always_go_to_g1(text: str) -> None:
         p_kb=0.9,
     )
     assert decide(sure, text) is None
+
+
+@pytest.mark.parametrize("text", ["What happens if my payment fails?", "What if my card expires?"])
+def test_what_if_questions_are_policy_not_account(text: str) -> None:
+    """Live call: 'What happens if my payment fails?' was flagged as an account question, so the agent asked
+    for the email and PIN instead of answering from the billing policy."""
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=True, needs_kb=False), 0.95, 0.9, 0.2)
+    r = decide(pred, text)
+    assert r is not None and not r.needs_account and r.needs_kb
+
+
+def test_what_if_naming_an_order_still_looks_up_the_account() -> None:
+    pred = Prediction(IntentResult(intent="in_scope", needs_account=True, needs_kb=False), 0.95, 0.9, 0.2)
+    r = decide(pred, "What happens if my order ORD-1182 is refunded twice?")
+    assert r is not None and r.needs_account

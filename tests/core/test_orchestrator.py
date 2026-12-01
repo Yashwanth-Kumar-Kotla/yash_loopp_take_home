@@ -1460,3 +1460,31 @@ async def test_scope_check_timeout_still_cannot_answer_off_topic_from_memory(poo
     assert "retrieval-augmented" not in text_of(ev)
     assert [g.detail for g in of(ev, "guard") if g.layer == "G1"] == ["classifier timeout"]
     assert any(g.layer == "G2" and g.decision == "escalate" for g in of(ev, "guard"))
+
+
+# ---------------------------------------------------------------- credentials across turns (live call 2)
+
+
+async def test_email_alone_asks_only_for_the_pin(pool: asyncpg.Pool) -> None:
+    llm = FakeLLM(["I need to verify you first."], intents=["in_scope+account"])
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "It's pro.priya@example.com.", mode="voice")
+    assert text_of(ev) == prompts.ASK_FOR_PIN_VOICE
+
+
+async def test_pin_in_a_later_turn_verifies_with_the_earlier_email(pool: asyncpg.Pool) -> None:
+    """Live call: the email came in one turn and the PIN in the next. The model passed "it's <email>" as
+    the email, which failed validation, and the agent said it didn't get the email."""
+    with_words = ("verify_customer", {"email": "it's pro.priya@example.com.", "pin": "2222"})
+    llm = FakeLLM(
+        ["I need to verify you first.", with_words, "You're on the Pro plan."],
+        intents=["in_scope+account", "in_scope+account"],
+    )
+    deps = make_deps(pool, llm)
+    sid = await deps.store.create_session()
+    await turn(deps, sid, "It's pro.priya@example.com.", mode="voice")
+    ev = await turn(deps, sid, "The PIN is 2222.", mode="voice")
+    ends = of(ev, "tool_end")
+    assert ends and ends[0].name == "verify_customer" and ends[0].ok
+    assert (await deps.store.load(sid)).facts.verified_customer_id

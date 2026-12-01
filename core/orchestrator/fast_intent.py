@@ -162,6 +162,9 @@ def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentR
         return IntentResult(intent="in_scope", needs_account=True, needs_kb=True)
     if rules.STATUS.search(text):  # what happened on their account: a lookup, not policy
         return IntentResult(intent="in_scope", needs_account=True, needs_kb=False)
+    names_account = rules.EMAIL.search(text) or re.search(r"\bORD-\d+", text, re.I)
+    if rules.HYPOTHETICAL.search(text) and not names_account:
+        return IntentResult(intent="in_scope", needs_account=False, needs_kb=True)
     account = r.needs_account or bool(rules.ACCOUNT_HINT.search(text))
     kb = r.needs_kb or bool(rules.POLICY_HINT.search(text))
     return IntentResult(intent="in_scope", needs_account=account, needs_kb=kb)

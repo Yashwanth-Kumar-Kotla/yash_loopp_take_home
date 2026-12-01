@@ -6,6 +6,7 @@ validate args → idempotency lookup → load account → gate → chaos → run
 import asyncio
 import hashlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -130,6 +131,9 @@ def canonical_args(tool: str, args: BaseModel) -> dict[str, Any]:
     return data
 
 
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
 def idempotency_key(session_id: str, tool: str, args: BaseModel) -> str:
     raw = f"{session_id}|{tool}|{json.dumps(canonical_args(tool, args), sort_keys=True)}"
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -156,6 +160,12 @@ async def execute(name: str, raw_args: dict[str, Any], ctx: ToolContext) -> Tool
     spec = REGISTRY.get(name)
     if spec is None:
         return done(False, error=_err("unknown_tool", f"No tool named {name}."))
+    if name == "verify_customer" and isinstance(raw_args.get("email"), str):
+        # Voice transcripts reach the model as "It's free.fiona@example.com."; it sometimes copies the words
+        # around the address too, which failed validation and made the agent say it didn't get the email.
+        found = _EMAIL.search(raw_args["email"])
+        if found:
+            raw_args = {**raw_args, "email": found.group(0)}
     try:
         args = spec.args_model.model_validate(raw_args)
     except ValidationError as e:
