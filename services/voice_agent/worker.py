@@ -219,7 +219,11 @@ def build_session(proc: JobProcess, turn_detector: Any) -> AgentSession[Any]:
         # Placeholder: LiveKit only runs the reply pipeline when an LLM object is present. It is never
         # called; SupportAgent.llm_node replaces it with our orchestrator.
         llm=lk_openai.LLM(model=s.llm_model),
-        tts=cartesia.TTS(model="sonic-3"),
+        # Two text-to-speech providers: if one fails mid-call (an outage, or a 402 when credits run out, which
+        # once ended a call with "voice unavailable"), the other takes over and the call keeps going.
+        tts=agents.tts.FallbackAdapter(
+            [cartesia.TTS(model="sonic-3"), deepgram.TTS(model="aura-2-thalia-en")], max_retry_per_tts=0
+        ),
         turn_handling=TurnHandlingOptions(
             turn_detection=turn_detector,  # end-of-turn model: words, not just silence
             # 0.3 s: the end-of-turn model still holds back on unfinished sentences, and a pause mid-email
