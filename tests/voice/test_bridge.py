@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import asyncpg
+import pytest
 
 from core.orchestrator import prompts
 from core.orchestrator.background import drain_background
@@ -412,3 +413,24 @@ async def test_speech_does_not_wait_for_screen_updates() -> None:
     async for _ in speech:
         pass
     assert [e["event"]["type"] for e in phone.sent] == ["turn_start", "tool_start", "token", "turn_end"]
+
+
+@pytest.mark.parametrize(
+    ("agent", "heard", "echo"),
+    [
+        ("One moment. Thanks, I can help with billing.", "Yes. One moment. Thanks.", True),  # live call
+        ("Let me check that. How can I help?", "Let me check", True),
+        ("Sure, I can help with billing. What do you need?", "I can help with billing.", True),
+        ("Just to confirm: refund seventy-nine dollars. Should I go ahead?", "Yes, go ahead.", False),
+        ("Should I go ahead?", "go ahead", False),  # a plain answer is never an echo
+        ("Your plan is Pro.", "What's my plan?", False),
+        ("I can help with billing or refunds.", "help with billing please", False),
+    ],
+)
+def test_the_agents_own_words_heard_back_are_not_a_turn(agent: str, heard: str, echo: bool) -> None:
+    """On laptop speakers the mic picked up the agent ("Let me check", "One moment. Thanks") and the agent
+    answered itself in a loop. Words the agent just said, heard back, don't start a turn."""
+    from services.voice_agent.bridge import customer_turn
+
+    said = [("user", "hi"), ("assistant", agent), ("user", heard)]
+    assert (customer_turn(said) is None) is echo

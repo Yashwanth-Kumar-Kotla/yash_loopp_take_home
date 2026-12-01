@@ -86,7 +86,10 @@ function CallBar({
   useEffect(() => {
     if (connection !== ConnectionState.Connected || micRequested.current) return;
     micRequested.current = true;
-    localParticipant.setMicrophoneEnabled(true).catch((e: Error) => {
+    // Asked for explicitly: on laptop speakers the agent's own voice reached the mic and was transcribed as
+    // the customer. voiceIsolation is used where the browser supports it.
+    const capture = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, voiceIsolation: true };
+    localParticipant.setMicrophoneEnabled(true, capture).catch((e: Error) => {
       const blocked = /permission|notallowed|denied/i.test(`${e.name} ${e.message}`);
       onFail(
         blocked

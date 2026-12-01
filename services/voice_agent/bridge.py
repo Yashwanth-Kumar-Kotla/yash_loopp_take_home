@@ -17,6 +17,7 @@ from typing import Any
 from core.memory.store import MemoryStore, StoredMessage
 from core.orchestrator import prompts
 from core.orchestrator.events import AgentEvent
+from core.orchestrator.rules import plain_yes_no
 from core.orchestrator.speech import dictation_unfinished, speakable, written_emails
 
 Publish = Callable[[dict[str, Any]], Awaitable[None]]
@@ -173,7 +174,25 @@ def customer_turn(said: Sequence[tuple[str, str]]) -> str | None:
     # "…pro dot priya." + "At example dot com…": the pause became a full stop; drop it so the address joins up
     joined = " ".join([p.rstrip(".,!?") for p in parts[:-1]] + parts[-1:])
     joined = written_emails(joined)
+    if agent_last and _is_echo(joined, agent_last):
+        return None
     asked = bool(re.search(r"\be-?mail\b", agent_last, re.IGNORECASE))
     if not joined or dictation_unfinished(joined, asked_for_email=asked):
         return None
     return joined
+
+
+# Words that sit around an echo without changing it ("Yes. One moment. Thanks." is still the agent's words).
+_ECHO_FILLER = {"yes", "yeah", "yep", "ok", "okay", "so", "um", "uh", "oh", "and"}
+
+
+def _is_echo(heard: str, agent: str) -> bool:
+    """The agent's own voice picked up by the mic (laptop speakers): what was heard, minus filler words, is
+    an exact run of at least two words from the agent's last message. A plain yes/no is never an echo, even
+    right after the agent asked "Should I go ahead?"."""
+    if plain_yes_no(heard) is not None:
+        return False
+    said = [w for w in re.findall(r"[a-z0-9']+", heard.lower()) if w not in _ECHO_FILLER]
+    words = re.findall(r"[a-z0-9']+", agent.lower())
+    n = len(said)
+    return n >= 2 and any(words[i : i + n] == said for i in range(len(words) - n + 1))
