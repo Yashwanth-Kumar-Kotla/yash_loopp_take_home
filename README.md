@@ -210,18 +210,21 @@ Measured on production voice calls from the server's own spans, timed from the m
 | **Customer stops → first sound** (filler or answer) | not measured | **1.52 s / 3.62 s** | Fillers play only while a tool or a model check runs |
 | **Customer stops → first word of the answer** | **2.19 s / 5.16 s** | **2.01 s / 4.13 s** | |
 
-The end-to-end numbers mix two things: how long the agent listens before deciding the customer is done, and how long the agent then takes. They are split here, from the same 62 turns (56 with an answer). The test calls leaned on refunds and account lookups, so tool turns are over-represented compared with everyday traffic.
+The end-to-end numbers mix two things: how long the agent listens before deciding the customer is done, and how long the agent then takes. They are split here.
+
+**Latest build** (1.5 s end-of-turn cap, short fillers, faster barge-in): 33 turns over 3 production calls, written to match everyday support traffic (mostly how-to, billing and policy questions, plus a verify and refund flow).
 
 | Part | p50 | p95 |
 |---|---|---|
-| Listening: customer stops → agent decides they're done (3.0 s cap, measured) | 0.68 s | 3.00 s |
-| Agent: decision → first word heard, all turns | 1.06 s | 2.52 s |
-| Agent: simple questions (no tools, 27 turns) | 0.86 s | 1.77 s |
-| Agent: tool turns (verify, account, refund; 29 turns) | 1.37 s | 3.05 s |
-| Customer stops → first sound, with the new 1.5 s cap (projected) | 1.52 s | 2.51 s |
-| Customer stops → first word of the answer, with the 1.5 s cap (projected) | 2.01 s | 3.81 s |
+| Listening: customer stops → agent decides they're done | 0.65 s | 1.50 s |
+| Agent: decision → first word heard, all turns | 1.42 s | 2.42 s |
+| Agent: no lookup (small talk, declines; 6 turns) | 0.69 s | 1.31 s |
+| Agent: knowledge-base search (21 turns) | 1.50 s | 2.04 s |
+| Agent: account tools (verify, account, refund; 6 turns) | 1.49 s | 3.36 s |
+| **Customer stops → first sound** (filler or answer) | **1.64 s** | **2.50 s** |
+| **Customer stops → first word of the answer** | **2.12 s** | **3.19 s** |
 
-The projected rows replay the same turns with any listening wait over 1.5 s cut to 1.5 s; they are not yet measured on new calls. The answer p95 stays near 3.8 s because of the multi-step refund turns and three turns with 1.1–1.7 s between the end-of-turn decision and the turn starting (session load and lock, not yet broken out as its own span).
+Compared with the 62 turns above, the slow end improved most: first sound p95 3.62 → 2.50 s and answer p95 4.13 → 3.19 s, because no turn now waits out a 3 s listening cap. The median answer is about the same (2.01 → 2.12 s); this set has more policy searches, and those turns often need the scope check as a model call (~0.7 s) when the local classifier isn't sure. 33 turns is a small sample, so the p95 is set by the two or three slowest turns.
 
 To keep the call conversational during heavy tool turns, the agent uses fillers. When verification, an account lookup, a policy search or a refund is running, a short "Sure." or "Okay." plays first, and the answer follows once the tools finish. So the caller hears something at about 1.5 s typically and 2.5 s at the slow end, even when the full answer takes longer. Quick answers skip the filler and go straight to the answer.
 
