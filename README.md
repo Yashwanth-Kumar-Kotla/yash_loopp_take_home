@@ -5,7 +5,7 @@
 A customer support agent for a made-up SaaS product, Nimbus Workspace. You can chat with it or talk to it, and both modes share one brain, one memory and one set of guardrails. It answers policy questions from a knowledge base with citations, verifies who you are, chains tools to look up your account and issue refunds within policy, and hands you to a human when it cannot answer safely. Every step is traced, timed and costed in an observability drawer.
 
 - **Live demo:** https://nimbus-support.vercel.app (API: https://api-production-92d6238a.up.railway.app/healthz)
-- **Loom walkthrough (4 min):** _added after recording_
+- **Loom walkthrough (5 min):** https://www.loom.com/share/99bfdfe1a80b473f86a61683410cb3ea
 
 | Requirement in the brief | Where it lives |
 |---|---|
