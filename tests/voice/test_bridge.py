@@ -9,6 +9,7 @@ from typing import Any
 import asyncpg
 
 from core.orchestrator import prompts
+from core.orchestrator.background import drain_background
 from core.orchestrator.events import (
     AgentEvent,
     StatusEvent,
@@ -17,7 +18,7 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
-from core.orchestrator.run import TurnContext, drain_background, run_turn
+from core.orchestrator.run import TurnContext, run_turn
 from core.pricing import Usage
 from services.voice_agent.bridge import events_to_speech, record_interruption
 from tests.core.test_orchestrator import VERIFY, FakeLLM, make_deps

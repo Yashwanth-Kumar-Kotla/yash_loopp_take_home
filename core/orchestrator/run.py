@@ -27,7 +27,8 @@ from core.chaos import ChaosFlags
 from core.config.rules import PolicyRules
 from core.llm.client import Done, LLMUnavailable, TextDelta, ToolCallDelta, UsageDelta
 from core.memory.store import WINDOW, MemoryStore, StoredMessage, Summarizer
-from core.orchestrator import prompts, rules
+from core.orchestrator import prompts, replies, rules
+from core.orchestrator.background import spawn, track
 from core.orchestrator.events import (
     AgentEvent,
     CitationEvent,
@@ -49,14 +50,14 @@ from core.orchestrator.guards import (
     classify_intent,
     has_citation,
 )
-from core.orchestrator.speech import spoken_dollars, spoken_order_id
+from core.orchestrator.speculation import Prefetch
+from core.orchestrator.trace_attrs import prompt_snapshot, summarize_tool, usage_attrs
 from core.pricing import Pricing, Usage, cost_usd
 from core.rag.retriever import Retriever
-from core.tools.gate import to_cents
 from core.tools.registry import REGISTRY, ToolContext, execute, openai_tools
 from core.tools.schemas import PendingAction, SessionFacts, ToolResult
 from core.tracing.redact import redact
-from core.tracing.tracer import Span, SpanSink, Tracer, drain_writes, queue_sink
+from core.tracing.tracer import Span, SpanSink, Tracer, queue_sink
 
 Mode = Literal["text", "voice"]
 MAX_STEPS = 6
@@ -67,27 +68,6 @@ POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
-
-# Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
-# tasks, so an unreferenced task can be garbage-collected mid-flight.
-_BACKGROUND: set[asyncio.Task[Any]] = set()
-
-
-def _spawn(coro: Any) -> None:
-    task = asyncio.get_running_loop().create_task(coro)
-    _BACKGROUND.add(task)
-    task.add_done_callback(_BACKGROUND.discard)
-
-
-def background_tasks() -> set[asyncio.Task[Any]]:
-    return set(_BACKGROUND)
-
-
-async def drain_background() -> None:
-    """Await in-flight background work (tests, graceful shutdown), including span writes."""
-    while _BACKGROUND:
-        await asyncio.gather(*list(_BACKGROUND), return_exceptions=True)
-    await drain_writes()
 
 
 class AgentLLM(Protocol):
@@ -143,53 +123,6 @@ async def run_turn(ctx: TurnContext, user_text: str) -> AsyncGenerator[AgentEven
             yield event
 
 
-_END = object()
-
-
-class _Prefetch:
-    """Speculative first model step: pulls the stream into a buffer while G1 runs. Nothing it produces
-    reaches the user, and no tool it asks for runs, until G1 has said the turn is in scope."""
-
-    def __init__(self, stream: AsyncIterator[Any]) -> None:
-        self._q: asyncio.Queue[Any] = asyncio.Queue()
-        self._head: list[Any] = []
-        self._task = asyncio.ensure_future(self._pump(stream))
-
-    async def _pump(self, stream: AsyncIterator[Any]) -> None:
-        try:
-            async for item in stream:
-                self._q.put_nowait(item)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as e:  # noqa: BLE001 - surfaced to the consumer in order
-            self._q.put_nowait(e)
-            return
-        self._q.put_nowait(_END)
-
-    async def first(self) -> Any:
-        """Wait for the first item without consuming it (it is replayed by __aiter__)."""
-        if not self._head:
-            self._head.append(await self._q.get())
-        return self._head[0]
-
-    async def __aiter__(self) -> AsyncIterator[Any]:
-        while True:
-            item = self._head.pop(0) if self._head else await self._q.get()
-            if item is _END:
-                return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
-
-    async def cancel(self) -> None:
-        """Discard it without waiting. Phone call: closing a model stream that is still generating took
-        0.5-0.7 s, and the turn sat idle for it. The close finishes in the background (drained on
-        shutdown)."""
-        self._task.cancel()
-        _BACKGROUND.add(self._task)
-        self._task.add_done_callback(_BACKGROUND.discard)
-
-
 class _Turn:
     def __init__(self, ctx: TurnContext, user_text: str) -> None:
         self.ctx, self.d, self.text, self.mode = ctx, ctx.deps, user_text.strip(), ctx.mode
@@ -223,6 +156,8 @@ class _Turn:
         self.ticket_id: str | None = None
         self.request_text = user_text  # what a system search is about
         self.last_char = ""  # last character streamed to the customer this turn
+        self.prefetch: Prefetch | None = None  # the speculative first step, while it may still be used
+        self.halted = False  # a system lookup ended the turn (escalation, verify first)
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -288,7 +223,7 @@ class _Turn:
             status="failed" if self.failed else "done",
         )
         if self.d.summarizer is not None and len(self.history) > WINDOW:
-            _spawn(store.maybe_summarize(sid, self.d.summarizer))
+            spawn(store.maybe_summarize(sid, self.d.summarizer))
         return TurnEndEvent(
             turn_id=self.ctx.turn_id,
             text=self.final_text,
@@ -307,201 +242,72 @@ class _Turn:
     # ------------------------------------------------------------------ routing (spec §6.4)
 
     async def _route(self) -> AsyncGenerator[AgentEvent, None]:
+        """One turn, in order: answers that need no model, the scope check (with the first model step and a
+        knowledge search already running beside it), fixed replies, the lookups the system runs itself, a
+        pending action's yes/no, then the bounded tool loop."""
         pending = self.facts.pending_confirmation
         if pending is not None and self.facts.turn_number - pending.proposed_turn_number > 1:
             # Stale: the conversation moved on since the proposal. A later "yes" must not execute it.
             self.facts.pending_confirmation = pending = None
-        # Identity lock, enforced before any model call: a verified session that mentions a different
-        # account's email gets the fixed answer (the model can't be talked into switching customers).
-        if self.facts.verified_email:
-            mentioned = {e.lower() for e in rules.EMAIL.findall(self.text)}
-            if mentioned - {self.facts.verified_email.lower()}:
-                yield GuardEvent(
-                    layer="G5",
-                    decision="blocked:identity_locked",
-                    detail="message names a different account than the verified one",
-                )
-                voice = self.mode == "voice"
-                async for ev in self._say(
-                    prompts.IDENTITY_LOCKED_VOICE if voice else prompts.IDENTITY_LOCKED_TEXT
-                ):
-                    yield ev
-                return
 
-        # A plain goodbye, thanks or greeting: fixed reply at once, no classifier or model call. Not while a
-        # yes/no is pending ("ok thanks" might be the yes).
-        bye = rules.small_talk(self.text) if pending is None else None
-        if bye is not None:
-            yield GuardEvent(layer="G1", decision="closing")
-            voice = self.mode == "voice"
-            reply = {
-                ("bye", False): prompts.GOODBYE_TEXT,
-                ("bye", True): prompts.GOODBYE_VOICE,
-                ("thanks", False): prompts.THANKS_TEXT,
-                ("thanks", True): prompts.THANKS_VOICE,
-                ("hello", False): prompts.HELLO_TEXT,
-                ("hello", True): prompts.HELLO_VOICE,
-            }[(bye, voice)]
-            async for ev in self._say(reply):
+        instant = self._instant_answer(pending)
+        if instant is not None:
+            guard, copy = instant
+            yield guard
+            async for ev in self._say(copy):
                 yield ev
             return
 
         last_assistant = next(
             (m.content for m in reversed(self.history[:-1]) if m.role == "assistant" and m.content), None
         )
-        # Latency: while G1 classifies, also search the knowledge base with the customer's own words.
-        # If G1 then says the answer needs policy facts, the results are ready and the model answers
-        # in ONE step (live traces: every extra model step costs ~0.66 s). It runs on a copy of the
-        # facts with chaos off, so an unused search leaves no trace. Skipped when an unverified
-        # customer just gave credentials (search must wait for verification: tier-filtered docs)
-        # or when a yes/no is pending.
         gave_credentials = not self.facts.verified_customer_id and bool(rules.EMAIL.search(self.text))
-        spec_search: tuple[asyncio.Task[ToolResult], SessionFacts] | None = None
-        if pending is None and not gave_credentials and len(self.text.split()) >= 2:
-            spec_search = self._start_search()
-        # Latency: while G1 classifies, start the main model's first step speculatively. Skipped when an
-        # action awaits confirmation (the affirm/deny outcome must be in the model's context).
-        prefetch = (
-            _Prefetch(
-                self.d.llm.stream(
-                    self._messages(),
-                    openai_tools(),
-                    first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
-                    chaos=self.chaos,
-                )
-            )
-            if self.d.parallel_g1
-            and pending is None
-            # Demo chaos: an armed model failure must hit a step the customer sees. A speculative step would
-            # use it up and then be discarded for a policy question, so the 429 / timeout never showed.
-            and not (self.chaos.rate_limit_next or self.chaos.llm_timeout_next)
+        # Started now, used only if the scope check says the turn needs them. The search runs on a copy of
+        # the facts with chaos off, so an unused one leaves no trace. It waits when an unverified customer
+        # just gave credentials: their plan's docs are only searchable after verification.
+        spec_search = (
+            self._start_search()
+            if pending is None and not gave_credentials and len(self.text.split()) >= 2
             else None
         )
-        # A plain "yes"/"no" to a pending question needs no classifier (live traces: ~0.75 s to label "yes").
-        # Anything more than that ("yes but only $50") still goes to G1.
+        self.prefetch = self._start_prefetch(pending)
+
         plain = rules.plain_yes_no(self.text) if pending is not None else None
-        # The fast classifier decides clear cases without a model call (G1: ~0.75 s, p95 ~1.2 s in prod).
-        # Only when nothing is pending: a yes/no depends on the conversation, which it doesn't see.
-        fast: IntentResult | None = None
-        prediction = None
-        if plain is None and pending is None and self.d.fast_intent:
-            prediction = self.d.fast_intent.predict(self.text)
-            fast = decide(prediction, self.text, has_context=last_assistant is not None)
+        prediction = (
+            self.d.fast_intent.predict(self.text)
+            if plain is None and pending is None and self.d.fast_intent
+            else None
+        )
+        fast = decide(prediction, self.text, has_context=last_assistant is not None) if prediction else None
         if plain is None and fast is None:
             # the scope check is a model call this turn (~0.6-1.5 s): voice may cover it with a filler
             yield StatusEvent(label="Checking your request…")
-        async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
-            if plain is not None:
-                g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)
-                usage, timed_out = None, False
-                s.set(rule="plain yes/no to a pending question")
-            elif fast is not None and prediction is not None:
-                g1, usage, timed_out = fast, None, False
-                s.set(source="fast", model="local classifier", confidence=round(prediction.confidence, 3))
-                _spawn(self._shadow_g1(fast, last_assistant))
-            else:
-                g1, usage, timed_out = await classify_intent(
-                    self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
-                )
-            intent, needs_account = g1.intent, g1.needs_account
-            s.set(
-                intent=intent,
-                needs_account=needs_account,
-                needs_kb=g1.needs_kb,
-                timed_out=timed_out,
-                **_usage_attrs(usage, self.d.pricing),
-            )
-        if usage:
-            self.usages.append(usage)
+        g1, timed_out = await self._scope_check(plain, fast, prediction, pending, last_assistant)
+        intent = g1.intent
 
-        if prefetch is not None and intent not in ("in_scope", "affirm", "deny"):
-            await prefetch.cancel()  # decline / human / chitchat (chitchat re-runs without tools)
-            prefetch = None
-        if intent in ("out_of_scope", "abusive"):
-            yield GuardEvent(layer="G1", decision="decline", detail=intent)
-            copy = {
-                ("out_of_scope", "text"): prompts.DECLINE_TEXT,
-                ("out_of_scope", "voice"): prompts.DECLINE_VOICE,
-                ("abusive", "text"): prompts.ABUSE_TEXT,
-                ("abusive", "voice"): prompts.ABUSE_VOICE,
-            }
-            async for ev in self._say(copy[(intent, self.mode)]):
-                yield ev
-            return
-        if intent in ("assistant_identity", "audio_issue"):
-            yield GuardEvent(layer="G1", decision=intent)
-            voice = self.mode == "voice"
-            friendly = {
-                "assistant_identity": prompts.IDENTITY_VOICE if voice else prompts.IDENTITY_TEXT,
-                "audio_issue": prompts.REPAIR_VOICE if voice else prompts.REPAIR_TEXT,
-            }[intent]
-            async for ev in self._say(friendly):
+        if self.prefetch is not None and intent not in ("in_scope", "affirm", "deny"):
+            await self._drop_prefetch()  # decline, handoff, chitchat (chitchat re-runs without tools)
+        fixed = replies.for_intent(intent, self.mode == "voice")
+        if fixed is not None:  # off topic, abusive, "who are you", call trouble: no tools, no model
+            declined = intent in ("out_of_scope", "abusive")
+            decision, detail = ("decline", intent) if declined else (intent, None)
+            yield GuardEvent(layer="G1", decision=decision, detail=detail)
+            async for ev in self._say(fixed):
                 yield ev
             return
         yield GuardEvent(layer="G1", decision=intent, detail="classifier timeout" if timed_out else None)
-
         if intent == "human_request":
             async for ev in self._escalate("customer_request", f"Customer asked for a human: {self.text}"):
                 yield ev
             return
 
-        # Account questions are answered from a LIVE lookup made this turn, never from memory (spec: the
-        # agent must not answer "did you refund it?" from history or a stale summary).
-        self.needs_account = needs_account and intent == "in_scope"
+        # Account questions are answered from a live lookup made this turn, never from memory.
+        self.needs_account = g1.needs_account and intent == "in_scope"
         self.needs_kb = g1.needs_kb and intent == "in_scope" and not rules.status_question(self.text)
-        if self.needs_kb and spec_search is not None and not self.searched:
-            # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
-            # model step
-            if prefetch is not None:
-                await prefetch.cancel()  # it was generated without these results
-                prefetch = None
-            async for ev in self._run_tool(
-                "search_policies",
-                {"query": rules.search_query(self.request_text, self.facts.tier)},
-                f"kb_{self.ctx.turn_id[:8]}",
-                precomputed=spec_search,
-            ):
-                yield ev
-            if self.escalate_reason or self.ask_verify:
-                async for ev in self._after_tool_stop():
-                    yield ev
-                return
-        elif self.needs_kb and prefetch is not None and not self.searched and not gave_credentials:
-            # (with credentials in the message, let the model verify first: a search before verification only
-            # sees public docs, and the final-answer gate still guarantees a search happens)
-            # A policy answer must come from retrieval. If the speculative step starts by writing text instead
-            # of searching, stop it now (live trace: a 2.3 s answer from memory was drafted, then discarded).
-            head = await prefetch.first()
-            if not (isinstance(head, ToolCallDelta) and head.name == "search_policies"):
-                await prefetch.cancel()
-                prefetch = None
-                self.kb_forced = True
-                self.force_tool = "search_policies"
-        # Already verified and policy is needed but nothing searched yet (e.g. right after a read-back "yes"):
-        # the system searches, overlapping the account lookup below.
-        late_search = (
-            self._start_search()
-            if self.needs_kb and spec_search is None and not self.searched and self.facts.verified_customer_id
-            else None
-        )
-        if self.needs_account and self.facts.verified_customer_id:
-            if prefetch is not None:  # the speculative step ran without the fresh account data
-                await prefetch.cancel()
-                prefetch = None
-            async for ev in self._run_tool("get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"):
-                yield ev
-        if late_search is not None:
-            async for ev in self._run_tool(
-                "search_policies",
-                {"query": rules.search_query(self.request_text, self.facts.tier)},
-                f"kb_{self.ctx.turn_id[:8]}",
-                precomputed=late_search,
-            ):
-                yield ev
-            if self.escalate_reason or self.ask_verify:
-                async for ev in self._after_tool_stop():
-                    yield ev
-                return
+        async for ev in self._system_lookups(spec_search, gave_credentials):
+            yield ev
+        if self.halted:
+            return
 
         if pending is not None and intent == "affirm":
             async for ev in self._run_tool(
@@ -511,13 +317,142 @@ class _Turn:
         elif pending is not None and intent == "deny":
             self.facts.pending_confirmation = None
 
-        async for ev in self._loop(tools=None if intent == "chitchat" else openai_tools(), prefetch=prefetch):
+        async for ev in self._loop(
+            tools=None if intent == "chitchat" else openai_tools(), prefetch=self.prefetch
+        ):
             yield ev
+
+    def _instant_answer(self, pending: PendingAction | None) -> tuple[GuardEvent, str] | None:
+        """Turns answered before any model call: a verified session naming a different account (the model
+        can't be talked into switching customers), and plain greetings, thanks and goodbyes. Not while a
+        yes/no is pending ("ok thanks" might be the yes)."""
+        voice = self.mode == "voice"
+        if self.facts.verified_email:
+            mentioned = {e.lower() for e in rules.EMAIL.findall(self.text)}
+            if mentioned - {self.facts.verified_email.lower()}:
+                guard = GuardEvent(
+                    layer="G5",
+                    decision="blocked:identity_locked",
+                    detail="message names a different account than the verified one",
+                )
+                return guard, prompts.IDENTITY_LOCKED_VOICE if voice else prompts.IDENTITY_LOCKED_TEXT
+        talk = rules.small_talk(self.text) if pending is None else None
+        if talk is not None:
+            return GuardEvent(layer="G1", decision="closing"), replies.small_talk(talk, voice)
+        return None
+
+    def _start_prefetch(self, pending: PendingAction | None) -> Prefetch | None:
+        """The main model's first step, started alongside the scope check. Not when a yes/no is pending (its
+        outcome must be in the model's context), and not when a demo model failure is armed (the speculative
+        step would use it up and be discarded, so the 429 or timeout would never show)."""
+        if (
+            not self.d.parallel_g1
+            or pending is not None
+            or self.chaos.rate_limit_next
+            or self.chaos.llm_timeout_next
+        ):
+            return None
+        stream = self.d.llm.stream(
+            self._messages(),
+            openai_tools(),
+            first_token_timeout=FIRST_TOKEN_TIMEOUT_S[self.mode],
+            chaos=self.chaos,
+        )
+        return Prefetch(stream)
+
+    async def _drop_prefetch(self) -> None:
+        if self.prefetch is not None:
+            await self.prefetch.cancel()
+            self.prefetch = None
+
+    async def _scope_check(
+        self,
+        plain: str | None,
+        fast: IntentResult | None,
+        prediction: Any,
+        pending: PendingAction | None,
+        last_assistant: str | None,
+    ) -> tuple[IntentResult, bool]:
+        """G1. A plain yes/no to a pending question is decided by rule; a clear turn by the local classifier
+        (~1 ms, with G1 re-checking it in the background); anything else by the G1 model call."""
+        async with self.tracer.span("guard", "G1", model=self.d.classifier_model) as s:
+            usage = None
+            timed_out = False
+            if plain is not None:
+                g1 = IntentResult(intent=plain, needs_account=False, needs_kb=False)
+                s.set(rule="plain yes/no to a pending question")
+            elif fast is not None:
+                g1 = fast
+                s.set(source="fast", model="local classifier", confidence=round(prediction.confidence, 3))
+                spawn(self._shadow_g1(fast, last_assistant))
+            else:
+                g1, usage, timed_out = await classify_intent(
+                    self.d.llm, self.d.classifier_model, self.text, last_assistant, pending is not None
+                )
+            s.set(
+                intent=g1.intent,
+                needs_account=g1.needs_account,
+                needs_kb=g1.needs_kb,
+                timed_out=timed_out,
+                **usage_attrs(usage, self.d.pricing),
+            )
+        if usage:
+            self.usages.append(usage)
+        return g1, timed_out
+
+    async def _system_lookups(
+        self, spec_search: "tuple[asyncio.Task[ToolResult], SessionFacts] | None", gave_credentials: bool
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """The lookups this turn needs, run by the system instead of costing a model step each: the policy
+        search (adopting the one that ran beside the scope check, or starting one) and the live account
+        overview, overlapped. Sets self.halted if a search result ends the turn (escalation, verify first)."""
+        if self.needs_kb and spec_search is not None and not self.searched:
+            await self._drop_prefetch()  # it was generated without these results
+            async for ev in self._adopt_search(spec_search):
+                yield ev
+            if self.halted:
+                return
+        elif self.needs_kb and self.prefetch is not None and not self.searched and not gave_credentials:
+            # A policy answer must come from retrieval. If the speculative step starts writing text instead of
+            # searching, stop it and force a search (a 2.3 s answer from memory was once drafted, then thrown
+            # away). With credentials in the message the model verifies first: before that, only public docs.
+            head = await self.prefetch.first()
+            if not (isinstance(head, ToolCallDelta) and head.name == "search_policies"):
+                await self._drop_prefetch()
+                self.kb_forced = True
+                self.force_tool = "search_policies"
+        late_search = (
+            self._start_search()
+            if self.needs_kb and spec_search is None and not self.searched and self.facts.verified_customer_id
+            else None
+        )
+        if self.needs_account and self.facts.verified_customer_id:
+            await self._drop_prefetch()  # it ran without the fresh account data
+            async for ev in self._run_tool("get_account_overview", {}, f"acct_{self.ctx.turn_id[:8]}"):
+                yield ev
+        if late_search is not None:
+            async for ev in self._adopt_search(late_search):
+                yield ev
+
+    async def _adopt_search(
+        self, search: "tuple[asyncio.Task[ToolResult], SessionFacts]"
+    ) -> AsyncGenerator[AgentEvent, None]:
+        async for ev in self._run_tool(
+            "search_policies",
+            {"query": rules.search_query(self.request_text, self.facts.tier)},
+            f"kb_{self.ctx.turn_id[:8]}",
+            precomputed=search,
+        ):
+            yield ev
+        if self.escalate_reason or self.ask_verify:
+            self.halted = True
+            async for ev in self._after_tool_stop():
+                yield ev
 
     # ------------------------------------------------------------------ the bounded tool loop
 
     async def _loop(
-        self, tools: list[dict[str, Any]] | None, prefetch: "_Prefetch | None" = None
+        self, tools: list[dict[str, Any]] | None, prefetch: "Prefetch | None" = None
     ) -> AsyncGenerator[AgentEvent, None]:
         for step in range(MAX_STEPS + 1):
             if step == MAX_STEPS:
@@ -543,7 +478,7 @@ class _Turn:
                 "llm",
                 f"llm step {step + 1}",
                 model=self.d.llm.model,
-                prompt=_prompt_snapshot(step_messages),
+                prompt=prompt_snapshot(step_messages),
                 tools_offered=bool(tools),
                 forced_tool=self.force_tool_name(forced),
             ) as s:
@@ -688,7 +623,7 @@ class _Turn:
                     s.set(
                         supported=result.supported,
                         unsupported_claims=result.unsupported_claims,
-                        **_usage_attrs(usage, self.d.pricing),
+                        **usage_attrs(usage, self.d.pricing),
                     )
                 if usage:
                     self.usages.append(usage)
@@ -754,8 +689,7 @@ class _Turn:
                 else asyncio.ensure_future(execute(name, args, self._tool_ctx(confirmed)))
             )
             if spec and spec.writes:
-                _BACKGROUND.add(task)
-                task.add_done_callback(_BACKGROUND.discard)
+                track(task)
             yield ToolStartEvent(name=name, label=spec.label if spec else name, args=redact(args))
             result: ToolResult = await (asyncio.shield(task) if spec and spec.writes else task)
             if name == "search_policies" and result.ok and result.data:
@@ -783,7 +717,7 @@ class _Turn:
             duration_ms=result.duration_ms,
             error_code=code,
             # a read that failed once and then worked: show it (the failure handling is part of the story)
-            summary=_summarize(name, result)
+            summary=summarize_tool(name, result)
             + (" · recovered on retry" if result.ok and result.attempts > 1 else ""),
         )
         if code and code not in NOT_GATE_CODES:
@@ -902,7 +836,7 @@ class _Turn:
                 needs_kb=g1.needs_kb,
                 timed_out=timed_out,
                 agrees=not timed_out and g1.intent == fast.intent,
-                **_usage_attrs(usage, self.d.pricing),
+                **usage_attrs(usage, self.d.pricing),
             )
 
     def _start_search(self) -> "tuple[asyncio.Task[ToolResult], SessionFacts]":
@@ -943,16 +877,12 @@ class _Turn:
             yield ev
 
     def _verify_copy(self) -> str:
-        """Say exactly why we can't answer yet: missing credential, failed match, or not verified."""
-        voice = self.mode == "voice"
-        if self.missing_creds:
-            what = " and ".join(self.missing_creds)
-            tpl = prompts.MISSING_CREDENTIALS_VOICE if voice else prompts.MISSING_CREDENTIALS_TEXT
-            return tpl.format(what=what)
-        if self.verify_failed_left is not None:
-            tpl = prompts.VERIFY_FAILED_VOICE if voice else prompts.VERIFY_FAILED_TEXT
-            return tpl.format(left=self.verify_failed_left, email=self.failed_email or "that email")
-        return prompts.VERIFY_FOR_ACCOUNT_VOICE if voice else prompts.VERIFY_FOR_ACCOUNT_TEXT
+        return replies.cannot_answer_yet(
+            voice=self.mode == "voice",
+            missing=self.missing_creds,
+            attempts_left=self.verify_failed_left,
+            failed_email=self.failed_email,
+        )
 
     def _escalation_summary(self) -> str:
         return f"Customer asked: {self.text}"[:600]
@@ -979,26 +909,7 @@ class _Turn:
 
     async def _confirm(self, proposal: PendingAction, *, preamble: str) -> AsyncGenerator[AgentEvent, None]:
         voice = self.mode == "voice"
-        cents = to_cents(str(proposal.args["amount"])) if proposal.tool == "issue_refund" else None
-        # The customer named a bigger amount than the gate allowed: say both, so "$500" never looks like a
-        # misheard "$900" (Loom check: the model proposed the cap with no explanation).
-        asked = rules.asked_cents(self.request_text)
-        partial = cents is not None and asked is not None and asked > cents
-        if voice:
-            action = proposal.summary
-            if cents is not None:  # said, not read: "seventy-nine dollars", "O R D eleven…"
-                order = spoken_order_id(str(proposal.args["order_id"]))
-                action = f"refund {spoken_dollars(cents)} on order {order}"
-            if partial:
-                assert asked is not None
-                copy = prompts.CONFIRM_PARTIAL_VOICE.format(asked=spoken_dollars(asked), action=action)
-            else:
-                copy = prompts.CONFIRM_VOICE.format(action=action)
-        elif partial:
-            assert asked is not None
-            copy = prompts.CONFIRM_PARTIAL_TEXT.format(asked=f"${asked / 100:,.2f}", action=proposal.summary)
-        else:
-            copy = prompts.CONFIRM_TEXT.format(action=proposal.summary)
+        copy = replies.confirmation(proposal, voice=voice, asked_cents=rules.asked_cents(self.request_text))
         if self.last_char and not self.last_char.isspace():  # after words already streamed this turn
             copy = (" " if voice else "\n\n") + copy
         yield self._token(copy)
@@ -1023,51 +934,3 @@ class _Turn:
         self.failed = True
         message = prompts.ERROR_COPY[kind].format(n=int(retry_after or 2))
         return ErrorEvent(kind=kind, retryable=retryable, user_message=message, retry_after=retry_after)
-
-
-def _summarize(name: str, r: ToolResult) -> str:
-    if not r.ok:
-        return r.error.message if r.error else "failed"
-    data = r.data or {}
-    if name == "verify_customer":
-        return f"Verified {data.get('name')} · {data.get('tier')} plan"
-    if name == "search_policies":
-        return f"{len(data.get('chunks', []))} passages · confidence {data.get('confidence')}"
-    if name == "issue_refund":
-        return f"Refund {data.get('refund_id')} · ${int(data.get('amount_cents', 0)) / 100:,.2f}"
-    if name == "create_escalation_ticket":
-        return f"Ticket {data.get('ticket_id')} · {data.get('priority')} priority"
-    if name == "get_account_overview":
-        return f"{len(data.get('orders', []))} orders · {data.get('tier')} plan"
-    return "done"
-
-
-def _prompt_snapshot(messages: list[dict[str, Any]], limit: int = 1500) -> list[dict[str, Any]]:
-    """What the model saw this step, for the drawer's prompt trace (redacted again by the tracer)."""
-    out = []
-    for m in messages:
-        item: dict[str, Any] = {"role": m["role"]}
-        if m.get("content"):
-            text = str(m["content"])
-            item["content"] = (
-                text if len(text) <= limit else text[:limit] + f"… [{len(text) - limit} more chars]"
-            )
-        if m.get("tool_calls"):
-            item["tool_calls"] = [
-                {"name": c["function"]["name"], "args": c["function"]["arguments"]} for c in m["tool_calls"]
-            ]
-        if m.get("tool_call_id"):
-            item["tool_call_id"] = m["tool_call_id"]
-        out.append(item)
-    return out
-
-
-def _usage_attrs(usage: Usage | None, pricing: Pricing) -> dict[str, Any]:
-    if usage is None:
-        return {}
-    return {
-        "input_tokens": usage.input_tokens,
-        "output_tokens": usage.output_tokens,
-        "cached_tokens": usage.cached_tokens,
-        "cost_usd": round(cost_usd(usage, pricing), 6),
-    }

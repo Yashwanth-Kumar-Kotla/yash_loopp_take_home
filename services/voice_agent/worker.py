@@ -35,7 +35,8 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from core.config.settings import get_settings
 from core.memory.store import SessionBusy
-from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
+from core.orchestrator.background import drain_background
+from core.orchestrator.run import Deps, TurnContext, run_turn
 from core.pricing import Usage, cost_usd
 from core.tracing.tracer import Tracer, db_sink
 from services.voice_agent.bridge import customer_turn, events_to_speech, record_interruption

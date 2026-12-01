@@ -6,7 +6,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from core.config.settings import VERSION, Settings, get_settings
-from core.orchestrator.run import Deps, drain_background
+from core.orchestrator.background import drain_background
+from core.orchestrator.run import Deps
 from services.api.ratelimit import Limits
 from services.api.routes import chaos, chat, personas, sessions, traces, voice
 

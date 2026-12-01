@@ -15,8 +15,9 @@ from core.config.rules import load_rules
 from core.llm.client import Done, LLMUnavailable, TextDelta, ToolCallDelta, UsageDelta
 from core.memory.store import MemoryStore
 from core.orchestrator import prompts
+from core.orchestrator.background import drain_background
 from core.orchestrator.events import AgentEvent
-from core.orchestrator.run import Deps, TurnContext, drain_background, run_turn
+from core.orchestrator.run import Deps, TurnContext, run_turn
 from core.pricing import Usage, load_pricing
 from core.rag.retriever import RetrievalResult, ScoredChunk
 
@@ -573,7 +574,7 @@ async def test_failed_pin_attempt_is_also_masked(pool: asyncpg.Pool) -> None:
 
 
 async def test_background_summary_is_tracked_and_completes(pool: asyncpg.Pool) -> None:
-    from core.orchestrator.run import background_tasks, drain_background
+    from core.orchestrator.background import background_tasks
 
     class Summ:
         async def summarize(self, previous: str, transcript: str) -> str:

@@ -7,9 +7,9 @@ import asyncpg
 import pytest
 
 from core.orchestrator import prompts
+from core.orchestrator.background import drain_background
 from core.orchestrator.fast_intent import FastIntent, Prediction, decide
 from core.orchestrator.guards import IntentResult
-from core.orchestrator.run import drain_background
 from tests.core.test_orchestrator import FakeLLM, make_deps, of, text_of, turn
 
 
