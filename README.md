@@ -196,20 +196,21 @@ The main demo chain, from one message ("Hi, I'm pro.priya@example.com, PIN 2222.
 
 ### Voice latency budget
 
-Measured on 38 production voice turns, from the moment the customer stops talking (`scripts/latency_probe.py` reads the server's own spans):
+Measured on production voice calls from the server's own spans, timed from the moment the customer stops talking. **Before** is 38 turns from the first calls; **now** is 62 turns from calls after the latency work.
 
-| Stage | p50 | p95 | What changed |
+| Stage | Before p50 / p95 | Now p50 / p95 | What changed |
 |---|---|---|---|
-| End of turn (VAD + speech-to-text final + turn model) | 625 ms | 1,610 ms | Endpointing 0.4 → 0.3 s; the turn model is warmed during the greeting (its first prediction had timed out at 3 s) |
-| G1 scope check | 811 ms | 1,500 ms | Clear turns: ~1 ms on the local classifier; the rest hedged (p95 1.10 s) |
-| Model first token (gpt-5.4-mini) | 580 ms | 1,076 ms | Unchanged: the floor with this provider |
-| Text-to-speech first audio (Cartesia) | 98 ms | 131 ms | Unchanged |
-| Waits nobody asked for | 210 ms | 1,281 ms | Removed: speech no longer waits on screen updates or trace writes |
-| Grounding check in voice | +0.9 s on 3 turns | | Moved after speaking: still checked, no longer held |
-| Email read-back | one extra turn | | Removed: verify at once, say the heard email only on a mismatch |
-| **Customer stops → first word of the answer** | **2.19 s** | **5.16 s** | |
+| End of turn (VAD + speech-to-text final + turn model) | 625 / 1,610 ms | 680 / 3,001 ms | Endpointing 0.4 → 0.3 s; the turn model is warmed during the greeting. The p95 is the turn model waiting (up to 3 s) when someone pauses mid-sentence |
+| G1 scope check | 811 / 1,500 ms | 675 / 1,055 ms as a model call; ~1 ms on the local classifier | Clear turns go to the local classifier (21 of 56 voice turns; spoken follow-ups that lean on the last message still go to G1); the model call is hedged |
+| Model first token (gpt-5.4-mini) | 580 / 1,076 ms | 561 / 832 ms | The floor with this provider |
+| Text-to-speech first audio (Cartesia) | 98 / 131 ms | 100 / 126 ms | |
+| Waits nobody asked for | 210 / 1,281 ms | removed | Speech no longer waits on screen updates or trace writes |
+| Grounding check in voice | +0.9 s on 3 turns | off the critical path | Checked after speaking, shown in the drawer |
+| Email read-back | one extra turn | removed | Verify at once; say the heard email only on a mismatch |
+| **Customer stops → first sound** (filler or answer) | not measured | **1.52 s / 3.6 s** | Fillers play only while a tool or a model check runs |
+| **Customer stops → first word of the answer** | **2.19 s / 5.16 s** | **2.01 s / 4.13 s** | |
 
-After these changes, in production: greetings, thanks and goodbyes answer in **~35 ms**, "what's your name?" in **22 ms**, a human handoff in **75 ms**, and chat first token p50 is **1.07 s** (was 1.42 s). With OpenAI's first token at ~0.58 s the voice floor is about 1.1–1.3 s; under 1 s needs a faster provider (Groq, Cerebras) or speech-to-speech, both noted under trade-offs.
+Turns the system answers itself are much faster: greetings, thanks, goodbyes, "what's your name?" and a human handoff take ~20–75 ms on the server (~0.7 s after the customer stops, most of it end-of-turn detection). In chat, first token p50 is **0.67–0.98 s** (was 1.42 s). The answer path is still two model calls on many voice turns (G1, then the answer), so the floor with OpenAI is about 1.1–1.3 s; under 1 s needs a faster provider (Groq, Cerebras) or speech-to-speech, both noted under trade-offs.
 
 ---
 
