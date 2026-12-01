@@ -1,4 +1,4 @@
-"""Calibrate the G2 confidence bands (spec §6.4) on evals/guardrail_set.jsonl.
+"""Calibrate the G2 confidence bands on evals/guardrail_set.jsonl.
 
 For every (tau_lo, tau_hi) pair it measures:
   hit@5        share of in-scope questions whose gold document is in the top 5

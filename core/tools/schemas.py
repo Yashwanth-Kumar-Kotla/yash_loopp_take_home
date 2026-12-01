@@ -74,8 +74,6 @@ class PendingAction(BaseModel):
 class SessionFacts(BaseModel):
     verified_customer_id: str | None = None
     verified_email: str | None = None  # one verified customer per session (identity lock)
-    email_to_confirm: str | None = None  # voice: email read back, awaiting the customer's "yes"
-    email_confirmed: str | None = None  # voice: email the customer confirmed after the read-back
     customer_name: str | None = None
     tier: Tier | None = None
     contract_status: str | None = None
@@ -104,10 +102,6 @@ class AccountSnapshot(BaseModel):
     contract_status: str
     orders: list[OrderRow]
     refunds_last_30d: int
-
-    @property
-    def refunded_cents_by_order(self) -> dict[str, int]:
-        return {o.id: o.refunded_cents for o in self.orders}
 
     def order(self, order_id: str) -> OrderRow | None:
         return next((o for o in self.orders if o.id.lower() == order_id.strip().lower()), None)

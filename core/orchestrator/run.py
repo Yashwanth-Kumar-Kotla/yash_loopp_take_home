@@ -1,4 +1,4 @@
-"""run_turn: one customer turn → a stream of AgentEvents (spec §7). Shared by chat and voice.
+"""run_turn: one customer turn → a stream of AgentEvents. Shared by chat and voice.
 
 G1 intent (fast classifier, BEFORE any retrieval or tool)
   ├─ out_of_scope / abusive → fixed decline copy. No tools, no retrieval, no ticket.
@@ -105,7 +105,7 @@ class Deps:
     classifier_model: str
     tracer_sinks: list[SpanSink] = field(default_factory=list)
     summarizer: Summarizer | None = None
-    parallel_g1: bool = True  # speculate the first model step while G1 classifies (latency, spec §8)
+    parallel_g1: bool = True  # speculate the first model step while G1 classifies (latency)
     # Local classifier for the clear cases (~1 ms); G1 decides the rest and shadows these. None: G1 only.
     fast_intent: "FastIntent | None" = None
 
@@ -244,7 +244,7 @@ class _Turn:
             out.append(SpanEvent(span=self.spans.get_nowait()))
         return out
 
-    # ------------------------------------------------------------------ routing (spec §6.4)
+    # ------------------------------------------------------------------ routing
 
     async def _route(self) -> AsyncGenerator[AgentEvent, None]:
         """One turn, in order: answers that need no model, the scope check (with the first model step and a

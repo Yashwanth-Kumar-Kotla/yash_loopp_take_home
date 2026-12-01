@@ -1,4 +1,4 @@
-"""Structure-aware hierarchical chunker for support-policy markdown (spec §6.2).
+"""Structure-aware hierarchical chunker for support-policy markdown.
 
 1. Split at H2/H3 headings: each policy section is a self-contained rule.
 2. Sections over max_tokens are split on paragraph, then sentence boundaries, with ~15% sentence overlap.

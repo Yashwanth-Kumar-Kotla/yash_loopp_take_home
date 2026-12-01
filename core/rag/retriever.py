@@ -1,4 +1,4 @@
-"""Hybrid retrieval (spec §6.3): pgvector cosine top-20 + Postgres full-text top-20, both tier-filtered,
+"""Hybrid retrieval: pgvector cosine top-20 + Postgres full-text top-20, both tier-filtered,
 fused with Reciprocal Rank Fusion (k=60), top-5 returned with a G2 confidence score and band."""
 
 import re

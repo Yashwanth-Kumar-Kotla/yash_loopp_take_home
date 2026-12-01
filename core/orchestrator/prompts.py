@@ -7,7 +7,7 @@ The system prompt prefix (SYSTEM_BASE) is byte-identical on every call so OpenAI
 
 from core.tools.schemas import SessionFacts
 
-# ---------- fixed copy (spec §6.4 routing table) ----------
+# ---------- fixed copy ----------
 
 DECLINE_TEXT = (
     "I can't help with that. I'm the support assistant for Nimbus Workspace. I can help with billing and "

@@ -1,4 +1,4 @@
-"""Shared conversation memory (spec §7.5). Postgres is the single source of truth, so chat (api process)
+"""Shared conversation memory. Postgres is the single source of truth, so chat (api process)
 and voice (voice-agent process) see the same history and facts, and switching modes keeps context.
 
 - messages: every user / assistant / tool message, with its mode (text | voice)
@@ -162,16 +162,6 @@ class MemoryStore:
             )
         )
 
-    async def mark_last_assistant_interrupted(self, session_id: str, turn_id: str, spoken_text: str) -> None:
-        await self.pool.execute(
-            """UPDATE messages SET interrupted = true, content = $3
-               WHERE id = (SELECT id FROM messages WHERE session_id = $1::uuid AND turn_id = $2::uuid
-                           AND role = 'assistant' AND tool_name IS NULL ORDER BY id DESC LIMIT 1)""",
-            session_id,
-            turn_id,
-            spoken_text,
-        )
-
     async def mask_in_session(self, session_id: str, secret: str) -> None:
         """Scrub a used secret (PIN) from every user message of the session (it may have been said in an
         earlier turn, e.g. before a voice read-back)."""
@@ -181,18 +171,6 @@ class MemoryStore:
             r"""UPDATE messages SET content = regexp_replace(content, '\m' || $2 || '\M', '****', 'g')
                WHERE session_id = $1::uuid AND role = 'user'""",
             session_id,
-            secret,
-        )
-
-    async def mask_in_turn(self, session_id: str, turn_id: str, secret: str) -> None:
-        """Replace a used secret (the support PIN) in this turn's user messages with ****."""
-        if not secret.isdigit():
-            return
-        await self.pool.execute(
-            r"""UPDATE messages SET content = regexp_replace(content, '\m' || $3 || '\M', '****', 'g')
-               WHERE session_id = $1::uuid AND turn_id = $2::uuid AND role = 'user'""",
-            session_id,
-            turn_id,
             secret,
         )
 

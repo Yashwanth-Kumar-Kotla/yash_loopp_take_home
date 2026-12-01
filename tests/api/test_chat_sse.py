@@ -138,7 +138,7 @@ async def test_ip_rate_limit_across_sessions(pool: asyncpg.Pool, monkeypatch: py
 
 
 async def test_second_concurrent_turn_409(pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Review Focus 4: two tabs on one session."""
+    """Two tabs on one session."""
     release = asyncio.Event()
     started = asyncio.Event()
 
@@ -163,7 +163,7 @@ async def test_second_concurrent_turn_409(pool: asyncpg.Pool, monkeypatch: pytes
 async def test_disconnect_mid_turn_write_completes_and_replay(
     pool: asyncpg.Pool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Review Focus 5: the client vanishes right after the refund starts. The refund must still commit,
+    """The client vanishes right after the refund starts. The refund must still commit,
     and re-sending the same turn_id must return the stored outcome without running the turn again."""
     llm = FakeLLM(
         [

@@ -1,4 +1,4 @@
-"""In-process token buckets (spec §10). One API instance → in-memory is correct and fast.
+"""In-process token buckets. One API instance → in-memory is correct and fast.
 Scale-out path: the same interface backed by Redis (documented trade-off in the README)."""
 
 import time

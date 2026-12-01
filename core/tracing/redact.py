@@ -1,4 +1,4 @@
-"""PII redaction applied to every span before it leaves the process (spec §9).
+"""PII redaction applied to every span before it leaves the process.
 Emails → first letter + *** @domain; any 'pin' key dropped; 4-digit runs after the word 'pin' masked."""
 
 import re

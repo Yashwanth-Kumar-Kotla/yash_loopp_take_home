@@ -127,7 +127,7 @@ async def test_filler_spoken_once_per_turn() -> None:
 
 
 async def test_interrupt_during_refund_commits_once(pool: asyncpg.Pool) -> None:
-    """Review Focus 2: the customer barges in right as the confirmed refund starts. It must commit exactly
+    """The customer barges in right as the confirmed refund starts. It must commit exactly
     once, and the history must show the agent's reply as interrupted."""
     llm = FakeLLM(
         [

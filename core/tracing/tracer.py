@@ -1,4 +1,4 @@
-"""Spans for the observability drawer (spec §9). One trace per turn (trace_id = turn_id).
+"""Spans for the observability drawer. One trace per turn (trace_id = turn_id).
 
     async with tracer.span("tool", "issue_refund", args=...) as s:
         ...

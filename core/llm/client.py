@@ -1,4 +1,4 @@
-"""Resilient streaming LLM client (spec §10).
+"""Resilient streaming LLM client.
 
 Policy, before the first token only (once text has reached the user we never silently re-send):
   • 429 / 5xx / connection errors → back off 0.5 s, then 1.5 s (±20% jitter, honoring retry-after ≤ 3 s);

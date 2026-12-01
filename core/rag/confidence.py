@@ -1,4 +1,4 @@
-"""Retrieval confidence (spec §6.4 G2).
+"""Retrieval confidence (G2).
 
 conf = 0.7·cosine_norm(top1) + 0.3·margin_norm + 0.05·lexical_hit, clipped to [0, 1]
   cosine_norm(c) = clip((c − 0.20) / 0.60, 0, 1)

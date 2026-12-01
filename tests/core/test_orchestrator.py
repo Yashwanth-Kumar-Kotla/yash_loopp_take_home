@@ -243,7 +243,7 @@ async def test_turn_persists_messages_and_reports_cost(pool: asyncpg.Pool) -> No
     assert ev[-1].type == "turn_end"
 
 
-# ---------------------------------------------------------------- routing rule (spec §6.4)
+# ---------------------------------------------------------------- routing rule
 
 
 async def test_off_topic_declines_without_ticket(pool: asyncpg.Pool) -> None:
@@ -708,10 +708,6 @@ async def test_interrupted_turn_still_persists_facts(pool: asyncpg.Pool) -> None
     llm = FakeLLM([VERIFY, "You're verified, Priya. Your plan includes many great features and..."])
     deps = make_deps(pool, llm)
     sid = await deps.store.create_session()
-    from core.tools.schemas import SessionFacts
-
-    # the email was already read back and confirmed (voice read-back is tested separately)
-    await deps.store.save_facts(sid, SessionFacts(email_confirmed="pro.priya@example.com"))
     tid = str(uuid.uuid4())
     gen = run_turn(
         TurnContext(session_id=sid, turn_id=tid, mode="voice", preemptive=False, deps=deps),

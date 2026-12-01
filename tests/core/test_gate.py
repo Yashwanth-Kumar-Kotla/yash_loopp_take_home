@@ -191,7 +191,7 @@ def test_escalation_always_allowed_unverified() -> None:
 
 
 def test_out_of_scope_is_not_a_ticket_reason() -> None:
-    # Off-topic questions are declined, never escalated (spec §6.4 routing rule).
+    # Off-topic questions are declined, never escalated.
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
