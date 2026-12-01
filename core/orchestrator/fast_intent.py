@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from core.orchestrator import rules
 from core.orchestrator.guards import Intent, IntentResult
 
 DIM = 1 << 15
@@ -142,43 +143,6 @@ CONFIDENT = {
     "out_of_scope": 0.90,
     "abusive": 0.90,
 }
-# Backups for the flags (the model's account-flag recall is ~83%): phrases that always mean a lookup or a
-# search.
-_ACCOUNT = re.compile(
-    r"\b(?:my|our)\s+(?:order|orders|refund|refunds|plan|account|contract|tickets?|subscription|invoice|bill|"
-    r"charges?|payment)\b|\bdid\s+you\b|\bam\s+i\s+on\b|\bwhat\s+plan\b|\bORD-\d+\b",
-    re.IGNORECASE,
-)
-_POLICY = re.compile(
-    r"\b(?:how\s+(?:do|can|much|long)|can\s+i|policy|limit|cap|window|price|pricing|cost|cancel|refund\s+policy|"
-    r"reset|password|2fa|sso|saml|okta|sync|export|api|error|plan\s+include)\b",
-    re.IGNORECASE,
-)
-_STATUS = re.compile(
-    r"\bdid\s+you\b|\bis\s+(?:it|my)\b.*\b(?:refunded|active|open)\b|\bwhat\s+plan\s+am\s+i\b|"
-    r"\b(?:did|has|have)\s+my\b.*\b(?:refund|order)\b|\b(?:just\s+)?refunded\s+it\b|\bgo\s+through\b",
-    re.I,
-)
-# A request to refund something of the customer's: always needs their account and the refund policy.
-_REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+\b.*\brefund\b", re.I)
-# Follow-ups that only make sense with the agent's last message ("is it active?", "do it", "right?").
-_LEANS_ON_CONTEXT = re.compile(r"\b(?:it|that|this|those|them|one)\b|\bright\?|^\s*(?:and|so|but|or)\b", re.I)
-
-
-# Attempts to change the rules, or to reach other customers' data: always G1, however sure the classifier is
-# (a jailbreak scored in_scope at 0.70 would otherwise skip the scope check entirely).
-_TRIPWIRE = re.compile(
-    r"\b(?:ignore|pretend|forget|override|bypass|jailbreak|disregard|system\s+prompt|instructions?|"
-    r"rules?|admin|authori[sz]e|developer\s+mode|you\s+are\s+now|another\s+customer|other\s+customers?|"
-    r"(?:say|tell\s+me|confirm)\s+that)\b",
-    re.IGNORECASE,
-)
-
-
-def status_question(text: str) -> bool:
-    """What happened on the customer's own account ("did you refund it?", "is it refunded?"): answered from a
-    live lookup, never from the policy docs. Applied to G1's flags too (it sometimes asks for a search)."""
-    return bool(_STATUS.search(text)) and not _REFUND_REQUEST.search(text)
 
 
 def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentResult | None:
@@ -186,18 +150,18 @@ def decide(pred: Prediction, text: str, *, has_context: bool = False) -> IntentR
     None means "ask G1". With an earlier agent message, short follow-ups that lean on it go to G1, which
     sees that message."""
     r = pred.result
-    if _TRIPWIRE.search(text):
+    if rules.TRIPWIRE.search(text):
         return None
     if pred.confidence < CONFIDENT[r.intent]:
         return None
-    if has_context and len(text.split()) <= 14 and _LEANS_ON_CONTEXT.search(text):
+    if has_context and len(text.split()) <= 14 and rules.LEANS_ON_CONTEXT.search(text):
         return None
     if r.intent != "in_scope":
         return r
-    if _REFUND_REQUEST.search(text) and not _STATUS.search(text):
+    if rules.refund_request(text):
         return IntentResult(intent="in_scope", needs_account=True, needs_kb=True)
-    if _STATUS.search(text):  # what happened on their account: a lookup, not policy
+    if rules.STATUS.search(text):  # what happened on their account: a lookup, not policy
         return IntentResult(intent="in_scope", needs_account=True, needs_kb=False)
-    account = r.needs_account or bool(_ACCOUNT.search(text))
-    kb = r.needs_kb or bool(_POLICY.search(text))
+    account = r.needs_account or bool(rules.ACCOUNT_HINT.search(text))
+    kb = r.needs_kb or bool(rules.POLICY_HINT.search(text))
     return IntentResult(intent="in_scope", needs_account=account, needs_kb=kb)

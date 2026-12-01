@@ -1,6 +1,6 @@
 import pytest
 
-from core.orchestrator.guards import plain_yes_no
+from core.orchestrator.rules import plain_yes_no
 
 
 @pytest.mark.parametrize(
@@ -54,6 +54,38 @@ def test_plain_yes_no(text: str, expected: str | None) -> None:
     ],
 )
 def test_closing(text: str, kind: str | None) -> None:
-    from core.orchestrator.guards import closing
+    from core.orchestrator.rules import small_talk
 
-    assert closing(text) == kind
+    assert small_talk(text) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "status", "refund"),
+    [
+        ("Did you refund my order?", True, False),
+        ("Is it active? You just refunded it, right?", True, False),
+        ("Please refund my most recent order.", False, True),
+        ("refund $900 on ORD-2150", False, True),
+        ("How do refunds work on Pro?", False, False),
+    ],
+)
+def test_status_question_and_refund_request(text: str, status: bool, refund: bool) -> None:
+    from core.orchestrator.rules import refund_request, status_question
+
+    assert status_question(text) is status
+    assert refund_request(text) is refund
+
+
+def test_search_query_uses_the_policy_topic_for_refund_requests_and_drops_credentials() -> None:
+    from core.orchestrator.rules import search_query
+
+    refund = search_query("I'm a@b.com, PIN 2222. Refund my last order", "pro")
+    assert refund.startswith("refund policy for the pro plan")
+    assert search_query("I'm a@b.com, PIN 2222. How do I set up SSO?", None) == "I'm , . How do I set up SSO?"
+
+
+def test_asked_cents() -> None:
+    from core.orchestrator.rules import asked_cents
+
+    assert asked_cents("refund $900 on ORD-2150, or $1,250.50 total") == 125050
+    assert asked_cents("refund my order") is None

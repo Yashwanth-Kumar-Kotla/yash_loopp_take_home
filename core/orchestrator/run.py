@@ -27,7 +27,7 @@ from core.chaos import ChaosFlags
 from core.config.rules import PolicyRules
 from core.llm.client import Done, LLMUnavailable, TextDelta, ToolCallDelta, UsageDelta
 from core.memory.store import WINDOW, MemoryStore, StoredMessage, Summarizer
-from core.orchestrator import prompts
+from core.orchestrator import prompts, rules
 from core.orchestrator.events import (
     AgentEvent,
     CitationEvent,
@@ -41,15 +41,13 @@ from core.orchestrator.events import (
     ToolStartEvent,
     TurnEndEvent,
 )
-from core.orchestrator.fast_intent import FastIntent, decide, status_question
+from core.orchestrator.fast_intent import FastIntent, decide
 from core.orchestrator.guards import (
     IntentResult,
     check_grounding,
     cited_chunks,
     classify_intent,
-    closing,
     has_citation,
-    plain_yes_no,
 )
 from core.orchestrator.speech import spoken_dollars, spoken_order_id
 from core.pricing import Pricing, Usage, cost_usd
@@ -68,19 +66,6 @@ TOKEN_BUDGET = 60_000
 POLICY_BLOCKS = frozenset(
     {"over_cap", "outside_window", "refund_frequency", "contract_inactive", "order_not_owned"}
 )
-_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PIN = re.compile(r"\b(?:pin\s*(?:is|:)?\s*)?(?:\d{4}|\*{4})\b", re.IGNORECASE)
-# A request to refund something of the customer's ("refund my last order", "refund $900 on ORD-2150")
-_DOLLARS = re.compile(r"\$\s?(\d[\d,]*(?:\.\d{1,2})?)")
-
-
-def _asked_cents(text: str) -> int | None:
-    """The largest dollar amount the customer named ("refund $900 on ORD-2150" → 90000), if any."""
-    amounts = [to_cents(m.replace(",", "")) for m in _DOLLARS.findall(text)]
-    return max(amounts) if amounts else None
-
-
-_REFUND_REQUEST = re.compile(r"\brefund\b.*\b(?:my|me|order|ORD-\d+)\b|\bORD-\d+\b.*\brefund\b", re.I)
 NOT_GATE_CODES = frozenset({"verification_failed", "tool_failure", "invalid_args", "unknown_tool"})
 
 # Strong references to fire-and-forget work (rolling summaries). asyncio only keeps weak references to
@@ -329,7 +314,7 @@ class _Turn:
         # Identity lock, enforced before any model call: a verified session that mentions a different
         # account's email gets the fixed answer (the model can't be talked into switching customers).
         if self.facts.verified_email:
-            mentioned = {e.lower() for e in _EMAIL.findall(self.text)}
+            mentioned = {e.lower() for e in rules.EMAIL.findall(self.text)}
             if mentioned - {self.facts.verified_email.lower()}:
                 yield GuardEvent(
                     layer="G5",
@@ -345,7 +330,7 @@ class _Turn:
 
         # A plain goodbye, thanks or greeting: fixed reply at once, no classifier or model call. Not while a
         # yes/no is pending ("ok thanks" might be the yes).
-        bye = closing(self.text) if pending is None else None
+        bye = rules.small_talk(self.text) if pending is None else None
         if bye is not None:
             yield GuardEvent(layer="G1", decision="closing")
             voice = self.mode == "voice"
@@ -370,7 +355,7 @@ class _Turn:
         # facts with chaos off, so an unused search leaves no trace. Skipped when an unverified
         # customer just gave credentials (search must wait for verification: tier-filtered docs)
         # or when a yes/no is pending.
-        gave_credentials = not self.facts.verified_customer_id and bool(_EMAIL.search(self.text))
+        gave_credentials = not self.facts.verified_customer_id and bool(rules.EMAIL.search(self.text))
         spec_search: tuple[asyncio.Task[ToolResult], SessionFacts] | None = None
         if pending is None and not gave_credentials and len(self.text.split()) >= 2:
             spec_search = self._start_search()
@@ -394,7 +379,7 @@ class _Turn:
         )
         # A plain "yes"/"no" to a pending question needs no classifier (live traces: ~0.75 s to label "yes").
         # Anything more than that ("yes but only $50") still goes to G1.
-        plain = plain_yes_no(self.text) if pending is not None else None
+        plain = rules.plain_yes_no(self.text) if pending is not None else None
         # The fast classifier decides clear cases without a model call (G1: ~0.75 s, p95 ~1.2 s in prod).
         # Only when nothing is pending: a yes/no depends on the conversation, which it doesn't see.
         fast: IntentResult | None = None
@@ -463,7 +448,7 @@ class _Turn:
         # Account questions are answered from a LIVE lookup made this turn, never from memory (spec: the
         # agent must not answer "did you refund it?" from history or a stale summary).
         self.needs_account = needs_account and intent == "in_scope"
-        self.needs_kb = g1.needs_kb and intent == "in_scope" and not status_question(self.text)
+        self.needs_kb = g1.needs_kb and intent == "in_scope" and not rules.status_question(self.text)
         if self.needs_kb and spec_search is not None and not self.searched:
             # results from the search that ran alongside G1: show it on the rail, skip the "decide to search"
             # model step
@@ -472,7 +457,7 @@ class _Turn:
                 prefetch = None
             async for ev in self._run_tool(
                 "search_policies",
-                {"query": self._kb_query()},
+                {"query": rules.search_query(self.request_text, self.facts.tier)},
                 f"kb_{self.ctx.turn_id[:8]}",
                 precomputed=spec_search,
             ):
@@ -508,7 +493,7 @@ class _Turn:
         if late_search is not None:
             async for ev in self._run_tool(
                 "search_policies",
-                {"query": self._kb_query()},
+                {"query": rules.search_query(self.request_text, self.facts.tier)},
                 f"kb_{self.ctx.turn_id[:8]}",
                 precomputed=late_search,
             ):
@@ -656,7 +641,7 @@ class _Turn:
                     if search is not None:
                         async for ev in self._run_tool(
                             "search_policies",
-                            {"query": self._kb_query()},
+                            {"query": rules.search_query(self.request_text, self.facts.tier)},
                             f"kb_{self.ctx.turn_id[:8]}",
                             precomputed=search,
                         ):
@@ -904,17 +889,6 @@ class _Turn:
         async for ev in self._say(template.format(ticket_id=self.ticket_id)):
             yield ev
 
-    def _kb_query(self) -> str:
-        """What the system searches for when it runs the search itself. A refund REQUEST reads nothing
-        like the policy text (measured: confidence 0.33-0.47, the escalate/verify bands), while the policy
-        topic for the customer's plan scores 0.93-0.97. Anything else is searched in the customer's own
-        words, without their email or PIN."""
-        if _REFUND_REQUEST.search(self.request_text):
-            plan = f"the {self.facts.tier} plan" if self.facts.tier else "each plan"
-            return prompts.REFUND_POLICY_QUERY.format(plan=plan)
-        words = _PIN.sub(" ", _EMAIL.sub(" ", self.request_text))
-        return " ".join(words.split())[:300]
-
     async def _shadow_g1(self, fast: IntentResult, last_assistant: str | None) -> None:
         """G1 on a turn the fast classifier already decided, off the critical path: its verdict and whether it
         agrees go in the trace, so drift is visible in production (same cost as before: G1 ran anyway)."""
@@ -937,7 +911,8 @@ class _Turn:
         ctx = self._tool_ctx(False)
         ctx.facts = self.facts.model_copy(deep=True)
         ctx.chaos = ChaosFlags()
-        task = asyncio.ensure_future(execute("search_policies", {"query": self._kb_query()}, ctx))
+        query = rules.search_query(self.request_text, self.facts.tier)
+        task = asyncio.ensure_future(execute("search_policies", {"query": query}, ctx))
         self._speculative.append(task)
         return task, ctx.facts
 
@@ -1007,7 +982,7 @@ class _Turn:
         cents = to_cents(str(proposal.args["amount"])) if proposal.tool == "issue_refund" else None
         # The customer named a bigger amount than the gate allowed: say both, so "$500" never looks like a
         # misheard "$900" (Loom check: the model proposed the cap with no explanation).
-        asked = _asked_cents(self.request_text)
+        asked = rules.asked_cents(self.request_text)
         partial = cents is not None and asked is not None and asked > cents
         if voice:
             action = proposal.summary
