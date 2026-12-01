@@ -39,6 +39,8 @@ export type TurnTrace = {
   guards: GuardRow[];
   prompts: { step: string; model?: string; ttftMs?: number; messages: PromptMessage[] }[];
   retrieval?: Retrieval;
+  // Speech-to-text streams the whole call and reports usage in ~5 s slices: a cost, not a wait.
+  stt?: { slices: number; seconds: number; costUsd: number };
 };
 
 const VOICE_KINDS = new Set(["stt", "eou", "tts"]);
@@ -94,9 +96,14 @@ export function groupByTurn(spans: Span[]): TurnTrace[] {
   const turns: TurnTrace[] = [];
   for (const [turnId, group] of groups) {
     const byId = new Map(group.map((s) => [s.id, s]));
-    const start = Math.min(...group.map((s) => Date.parse(s.started_at)));
-    const end = Math.max(...group.map((s) => Date.parse(s.started_at) + s.duration_ms));
-    const bars: Bar[] = group
+    // Speech-to-text slices are left out of the timing: they cover the whole call (one per ~5 s, filed under
+    // whichever turn is current), so they started before the customer finished and stretched every voice
+    // turn. Without them a voice turn starts at its end-of-turn bar: when the customer stopped talking.
+    const sttSpans = group.filter((s) => s.kind === "stt");
+    const timed = sttSpans.length < group.length ? group.filter((s) => s.kind !== "stt") : group;
+    const start = Math.min(...timed.map((s) => Date.parse(s.started_at)));
+    const end = Math.max(...timed.map((s) => Date.parse(s.started_at) + s.duration_ms));
+    const bars: Bar[] = timed
       .map((s) => ({
         id: s.id,
         kind: s.kind,
@@ -140,6 +147,14 @@ export function groupByTurn(spans: Span[]): TurnTrace[] {
       guards: guardRows(group),
       prompts,
       retrieval: search ? (search.attrs.retrieval as Retrieval) : undefined,
+      stt:
+        timed !== group
+          ? {
+              slices: sttSpans.length,
+              seconds: sttSpans.reduce((t, s) => t + s.duration_ms, 0) / 1000,
+              costUsd: sttSpans.reduce((t, s) => t + num(s.attrs.cost_usd), 0),
+            }
+          : undefined,
     });
   }
   return turns.sort((a, b) => a.startedAt - b.startedAt);

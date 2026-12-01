@@ -240,8 +240,14 @@ function Timeline({ t }: { t: TurnTrace }) {
           );
         })}
       </ul>
+      {t.stt && (
+        <p className="mt-3 font-mono text-[10.5px] text-ink-2">
+          Speech-to-text streamed for {Math.round(t.stt.seconds)} s ({t.stt.slices} × ~5 s) · ${t.stt.costUsd.toFixed(4)}
+          <span className="text-muted"> · cost, not waiting time</span>
+        </p>
+      )}
       <p className="mt-3 font-mono text-[10px] leading-relaxed text-muted">
-        Bars are offsets from the turn&apos;s first span. The black tick on a model step marks its first token. Click a row for
+        Bars are offsets from the turn&apos;s first span (in voice, from when the customer stopped talking). The black tick on a model step marks its first token. Click a row for
         its attributes.
       </p>
     </div>

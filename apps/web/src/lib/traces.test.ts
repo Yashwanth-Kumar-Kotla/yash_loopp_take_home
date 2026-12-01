@@ -87,6 +87,22 @@ describe("groupByTurn", () => {
     expect(turns[0].guards).toEqual([{ layer: "G3", decision: "unsupported", detail: "checked after speaking" }]);
   });
 
+  it("speech-to-text slices are a cost, not part of a voice turn's timing", () => {
+    // the mic streams the whole call: one ~5 s slice started before the customer finished, two came after
+    const turns = groupByTurn([
+      span("v", "stt", "speech-to-text", -4000, 5000, { cost_usd: 0.0004 }),
+      span("v", "eou", "end of turn", 0, 500),
+      span("v", "turn", "turn", 500, 1500, { ttft_ms: 900 }),
+      span("v", "stt", "speech-to-text", 1000, 5000, { cost_usd: 0.0004 }),
+      span("v", "stt", "speech-to-text", 6000, 5000, { cost_usd: 0.0004 }),
+    ]);
+    const t = turns[0];
+    expect(t.bars.map((b) => [b.kind, b.offsetMs])).toEqual([["eou", 0], ["turn", 500]]);
+    expect(t.totalMs).toBe(2000); // end of turn → reply done, not the 15 s the slices span
+    expect(t.stt).toEqual({ slices: 3, seconds: 15, costUsd: expect.closeTo(0.0012, 6) });
+    expect(t.costUsd).toBeCloseTo(0.0012, 6); // still counted in the cost
+  });
+
   it("spans with no root turn (early voice metrics) still form a group", () => {
     const turns = groupByTurn([span("voice-abc", "stt", "speech-to-text", 0, 5000, { cost_usd: 0.0006 })]);
     expect(turns).toHaveLength(1);
