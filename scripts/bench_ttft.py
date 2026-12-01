@@ -1,7 +1,7 @@
 """Benchmark time-to-first-token and tool-call correctness for candidate chat models.
 
 Usage:  uv run python scripts/bench_ttft.py gpt-4.1-mini gpt-4o-mini [--n 20]
-Writes nothing; paste the printed table into docs/bench.md.
+Writes nothing; paste the printed table into the README.
 """
 
 import argparse

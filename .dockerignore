@@ -2,7 +2,6 @@
 **/__pycache__
 apps
 .git
-.superpowers
 .env
 .mypy_cache
 .ruff_cache

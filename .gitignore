@@ -5,10 +5,6 @@ __pycache__/
 .env.local
 node_modules/
 .next/
-.superpowers/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
-
-# local tooling, not part of the project
-.claude/

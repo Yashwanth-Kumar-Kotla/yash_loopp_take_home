@@ -154,7 +154,7 @@ Ingest is idempotent. A fingerprint of content, chunker version and embedding mo
 
 ### Calibrated thresholds
 
-The confidence bands come from an eval, not a guess ([eval_guardrails.py](scripts/eval_guardrails.py), full table in [docs/evals.md](docs/evals.md)):
+The confidence bands come from an eval, not a guess ([eval_guardrails.py](scripts/eval_guardrails.py) over [guardrail_set.jsonl](evals/guardrail_set.jsonl)):
 
 | Metric (44 questions) | Result |
 |---|---|
@@ -300,7 +300,7 @@ A turn that needs tools waits on two model calls in a row: the scope check and t
 - When the refund tool returns a proposal, the system asks for the yes with the gate's exact amount and order, so no model step is spent on the question. A plain "yes" or "no" skips the scope check.
 - A discarded speculative step is cancelled in the background instead of the turn waiting 0.5–0.7 s for its stream to close. OpenAI connections stay open for 60 s instead of 5 s.
 
-The p95 is mostly single slow OpenAI calls. Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24% ([docs/bench.md](docs/bench.md)).
+The p95 is mostly single slow OpenAI calls. Earlier rounds took local turn p50 from 1.92 s to 1.55 s and cut tokens by about 24%.
 
 What keeps cost down: a small model for the guard checks, a byte-stable system prompt so OpenAI bills repeats at the cached rate, `reasoning_effort=none`, G3 only in the middle band, a rolling summary instead of the whole history, a 200k token budget per session, an embedding cache, and declines that never reach the main model.
 
@@ -322,8 +322,6 @@ Costs are estimates from list prices in [pricing.yaml](pricing.yaml).
 - **Traces poll Postgres every 0.5 s.** Simple and works across both processes. At scale I would move to LISTEN/NOTIFY or export to OpenTelemetry or Langfuse.
 - **In-memory rate limiter.** Correct for one API instance. More instances would need Redis.
 - **Prices in `pricing.yaml` are list prices** entered by hand, so the dollar figures are estimates.
-
-More detail on each decision, with the test that proves it, is in [docs/ENGINEERING_REPORT.md](docs/ENGINEERING_REPORT.md).
 
 ---
 
@@ -384,8 +382,6 @@ cd apps/web && npm install && npm run dev
 Open http://localhost:3000. If the API is not on `localhost:8000`, set `NEXT_PUBLIC_API_URL` in `apps/web/.env.local`.
 
 **Demo customers** (header menu): Priya `pro.priya@example.com` / 2222 (Pro), Eli `ent.eli@example.com` / 3333 (Enterprise), Omar `pro.expired.omar@example.com` / 4444 (expired contract), Sam `suspended.sam@example.com` / 5555 (suspended), Fiona `free.fiona@example.com` / 1111 (Free).
-
-A step-by-step script covering every requirement is in [docs/E2E_TEST_PLAN.md](docs/E2E_TEST_PLAN.md), and a voice script is in [docs/voice-test-script.md](docs/voice-test-script.md).
 
 ## Deploy
 
@@ -452,5 +448,4 @@ core/tracing/          spans, sinks, PII redaction
 core/db/               schema, seed data, migrations
 data/                  policy documents and policy_rules.yaml
 evals/, scripts/       eval set, benchmarks, e2e suite, performance report
-docs/                  design spec, engineering report, evals, benchmarks, test plans
 ```
