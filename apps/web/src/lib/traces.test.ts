@@ -79,6 +79,14 @@ describe("groupByTurn", () => {
     expect(t.retrieval?.chunks[0].id).toBe("refunds#x");
   });
 
+  it("a voice answer's grounding check after speaking shows as G3, marked as such", () => {
+    const turns = groupByTurn([
+      span("v", "turn", "turn", 0, 1500),
+      span("v", "guard", "G3 after speaking", 1600, 700, { supported: false }),
+    ]);
+    expect(turns[0].guards).toEqual([{ layer: "G3", decision: "unsupported", detail: "checked after speaking" }]);
+  });
+
   it("spans with no root turn (early voice metrics) still form a group", () => {
     const turns = groupByTurn([span("voice-abc", "stt", "speech-to-text", 0, 5000, { cost_usd: 0.0006 })]);
     expect(turns).toHaveLength(1);

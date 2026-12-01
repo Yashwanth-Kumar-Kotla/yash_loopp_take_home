@@ -64,8 +64,13 @@ function guardRows(spans: Span[]): GuardRow[] {
         .filter(Boolean)
         .join(" · ");
       rows.push({ at, row: { layer: "G1", decision: String(a.intent ?? "?"), detail: flags || undefined } });
-    } else if (s.kind === "guard" && s.name === "G3") {
-      rows.push({ at, row: { layer: "G3", decision: a.supported ? "supported" : "unsupported", detail: undefined } });
+    } else if (s.kind === "guard" && (s.name === "G3" || s.name === "G3 after speaking")) {
+      // voice checks a middle-band answer after it is spoken (holding it cost seconds of silence)
+      const after = s.name !== "G3";
+      rows.push({
+        at,
+        row: { layer: "G3", decision: a.supported ? "supported" : "unsupported", detail: after ? "checked after speaking" : undefined },
+      });
     } else if (s.kind === "tool" && s.name === "search_policies" && a.retrieval) {
       const r = a.retrieval as Retrieval;
       rows.push({ at, row: { layer: "G2", decision: r.band, detail: `confidence ${r.confidence.toFixed(2)}` } });

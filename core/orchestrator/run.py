@@ -14,6 +14,7 @@ G1 intent (fast classifier, BEFORE any retrieval or tool)
 
 import asyncio
 import json
+import logging
 import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -60,6 +61,7 @@ from core.tracing.redact import redact
 from core.tracing.tracer import Span, SpanSink, Tracer, queue_sink
 
 Mode = Literal["text", "voice"]
+log = logging.getLogger("orchestrator")
 MAX_STEPS = 6
 FIRST_TOKEN_TIMEOUT_S = {"text": 8.0, "voice": 4.0}
 TURN_TIMEOUT_S = {"text": 20.0, "voice": 12.0}
@@ -141,6 +143,7 @@ class _Turn:
         self.last_chunks: list[dict[str, Any]] = []
         self.searched = False
         self.needs_g3 = False
+        self.middle_band = False  # the search landed between the thresholds (G3 territory)
         self.escalate_reason: str | None = None
         self.ask_verify = False
         self.needs_account = False  # G1: answer requires live account data → lookup THIS turn is mandatory
@@ -640,6 +643,8 @@ class _Turn:
             yield self._token(text)
         elif self.searched and self.mode == "text" and not has_citation(text):
             yield GuardEvent(layer="G4", decision="warn_missing_citation")
+        if self.mode == "voice" and self.middle_band and text:
+            spawn(self._grounding_after_speaking(text))
 
         cites = cited_chunks(text, self.cite_map)
         if cites:
@@ -785,6 +790,7 @@ class _Turn:
                 # calls). Chat keeps it; voice relies on the similarity threshold, which the brief allows
                 # ("an explicit similarity threshold and/or a secondary verification check").
                 self.needs_g3 = self.mode == "text"
+                self.middle_band = True
         if name == "create_escalation_ticket" and result.ok and result.data:
             self.ticket_id = result.data["ticket_id"]
             yield EscalatedEvent(ticket_id=result.data["ticket_id"], reason_code=result.data["reason_code"])
@@ -822,6 +828,20 @@ class _Turn:
         }.get(reason, prompts.HANDOFF_VOICE if voice else prompts.HANDOFF_TEXT)
         async for ev in self._say(template.format(ticket_id=self.ticket_id)):
             yield ev
+
+    async def _grounding_after_speaking(self, text: str) -> None:
+        """Voice doesn't hold a middle-band answer for G3 (that cost 3.6-4.5 s of silence), so the answer is
+        checked after it is spoken, off the critical path. The verdict and any unsupported claims go to the
+        trace, where the drawer shows them."""
+        async with self.tracer.span("guard", "G3 after speaking", model=self.d.classifier_model) as s:
+            result, usage = await check_grounding(self.d.llm, self.d.classifier_model, text, self.last_chunks)
+            s.set(
+                supported=result.supported,
+                unsupported_claims=result.unsupported_claims,
+                **usage_attrs(usage, self.d.pricing),
+            )
+        if not result.supported:
+            log.warning("voice answer not supported by the retrieved policy: %s", result.unsupported_claims)
 
     async def _shadow_g1(self, fast: IntentResult, last_assistant: str | None) -> None:
         """G1 on a turn the fast classifier already decided, off the critical path: its verdict and whether it

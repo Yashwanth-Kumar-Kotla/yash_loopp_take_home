@@ -1422,3 +1422,22 @@ async def test_greeting_gets_an_instant_fixed_reply(pool: asyncpg.Pool) -> None:
     ev = await turn(deps, sid, "Hi, how are you?", mode="voice")
     assert text_of(ev) == prompts.HELLO_VOICE and llm.calls == 0
     assert [g.decision for g in of(ev, "guard") if g.layer == "G1"] == ["closing"]
+
+
+@pytest.mark.parametrize("grounded", [True, False])
+async def test_voice_middle_band_answer_is_grounding_checked_after_it_is_spoken(
+    pool: asyncpg.Pool, grounded: bool
+) -> None:
+    """Voice doesn't hold a middle-band answer for G3 (that cost 3.6-4.5 s of silence), but the answer is
+    still checked: after it is spoken, in the background, with the verdict in the trace for the drawer."""
+    llm = FakeLLM(
+        [("search_policies", {"query": "refunds"}), "Pro refunds are up to $100."], grounded=grounded
+    )
+    deps = make_deps(pool, llm, band="verify")
+    spans = capture_spans(deps)
+    sid = await deps.store.create_session()
+    ev = await turn(deps, sid, "How do refunds work on Pro?", mode="voice")
+    assert "$100" in text_of(ev) and not any(g.layer == "G3" for g in of(ev, "guard"))  # not held
+    await drain_background()
+    after = [sp for sp in spans if sp.name == "G3 after speaking"]
+    assert len(after) == 1 and after[0].attrs["supported"] is grounded

@@ -117,7 +117,7 @@ The model decides which tools to call. Code decides whether it is allowed to. Th
 |---|---|---|
 | **G1 scope** | Tags intent and whether the turn needs account data or the knowledge base. A local classifier decides clear turns in ~1 ms; gpt-4.1-mini (hedged) decides the rest, and always anything that tries to change the rules. Plain greetings, thanks and goodbyes get fixed copy | Off topic or abusive: fixed decline text, no tools, no ticket |
 | **G2 retrieval confidence** | `0.7·similarity + 0.3·margin + keyword agreement`, thresholds calibrated on 44 questions | Below 0.40: ticket to a human (`low_confidence`) |
-| **G3 grounding** | Each claim in the draft must be supported by a cited chunk (verify band, chat only; see trade-offs) | Unsupported: ticket. It fails closed, so a verifier outage escalates instead of guessing. |
+| **G3 grounding** | Each claim in the draft must be supported by a cited chunk (verify band; in voice, checked after speaking) | Unsupported: ticket. It fails closed, so a verifier outage escalates instead of guessing. |
 | **G4 citations** | Policy answers must cite `[c1]`-style chunk tags | Missing citation counts as unsupported |
 | **G5 policy gate** | Deterministic preconditions on every tool | Structured error the model must explain; escalation offered |
 | **Live data rule** | Account questions need verification **and** a fresh `get_account_overview` this turn | An answer from memory is discarded, never shown |
@@ -205,7 +205,7 @@ Measured on 38 production voice turns, from the moment the customer stops talkin
 | Model first token (gpt-5.4-mini) | 580 ms | 1,076 ms | Unchanged: the floor with this provider |
 | Text-to-speech first audio (Cartesia) | 98 ms | 131 ms | Unchanged |
 | Waits nobody asked for | 210 ms | 1,281 ms | Removed: speech no longer waits on screen updates or trace writes |
-| Grounding check in voice | +0.9 s on 3 turns | | Removed in voice (chat keeps it) |
+| Grounding check in voice | +0.9 s on 3 turns | | Moved after speaking: still checked, no longer held |
 | Email read-back | one extra turn | | Removed: verify at once, say the heard email only on a mismatch |
 | **Customer stops → first word of the answer** | **2.19 s** | **5.16 s** | |
 
@@ -295,7 +295,7 @@ Costs are estimates from list prices in [pricing.yaml](pricing.yaml).
 - **gpt-5.4-mini for the agent, gpt-4.1-mini for guards.** Picked by benchmark for time to first token and tool-call accuracy, not by name.
 - **One speculative search per in-scope question.** It costs one embedding call when the turn did not need it, and saves a full model step when it did.
 - **Preemptive voice generation off.** Safer writes over ~0.3 s of voice latency.
-- **G3 only in the verify band, and only in chat.** Confident answers stream immediately and are not claim-checked. In voice the grounding check held whole answers for 3.6–4.5 s, so voice relies on the similarity threshold (the brief asks for "a threshold and/or a secondary check"). On the eval set that leaves 2 of 24 out-of-scope questions (Enterprise-only topics asked from a lower tier) without the second check in voice; they still only see tier-filtered docs.
+- **G3 only in the verify band, and in voice only after speaking.** Confident answers stream immediately and are not claim-checked. In chat a middle-band answer is held until G3 passes. In voice that hold cost 3.6–4.5 s of silence, so the answer is spoken first and G3 checks it in the background; the verdict and any unsupported claims show in the drawer ("checked after speaking"). The cost: in voice an unsupported claim is flagged, not prevented.
 - **No email read-back before verifying.** It cost a full extra turn. A misheard email now costs a PIN attempt (3 before lockout), and the failure message says which email was heard so the customer can correct it.
 - **A local intent classifier in front of G1.** Trained on ~1,650 synthetic messages labeled by G1 itself, with conservative per-intent confidence bars; G1 still runs in the background on every decided turn ("G1 shadow" in the trace) so disagreement is visible. Rule-override wording always goes to G1.
 - **Faster than ~1 s would need a different model path.** Groq or Cerebras cut model first token to roughly 0.1–0.2 s but open models are weaker at multi-step tool calling; speech-to-speech (OpenAI Realtime) is faster still but gives up holding answers for checks. Both are measured experiments for later, not changes for the deadline.
